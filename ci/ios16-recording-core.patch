@@ -1,3 +1,273 @@
+diff --git a/Trace/Services/NetworkCaptureService.swift b/Trace/Services/NetworkCaptureService.swift
+index 5d1f7ee..293388d 100644
+--- a/Trace/Services/NetworkCaptureService.swift
++++ b/Trace/Services/NetworkCaptureService.swift
+@@ -63,6 +63,8 @@ class NetworkCaptureService: NetworkCaptureServiceProtocol {
+     private let saveConfiguration: (CaptureConfiguration) throws -> Void
+     private let waitForRecordingRetry: () async throws -> Void
+     private var operationInProgress = false
++    /// Highest generation accepted from the extension. A reply older than this is stale.
++    private var lastAppliedGeneration = 0
+     @Published private(set) var recordingState: RecordingState
+ 
+     var isCapturing: Bool { vpnManager.isConnected && recordingState == .recording }
+@@ -99,7 +101,13 @@ class NetworkCaptureService: NetworkCaptureServiceProtocol {
+         try await prepareForControl()
+         if vpnManager.isConnected {
+             do { applyConfirmedRecordingState(try await queryRecordingState()) }
+-            catch { recordingState = .unknown; throw error }
++            catch {
++                // A read-only query never consults another source here: the snapshot fallback
++                // belongs to the caller, which alone knows whether an unconfirmed state may be
++                // resolved from the published file.
++                recordingState = .unknown
++                throw error
++            }
+         } else if vpnManager.isDefinitelyStopped {
+             applyConfirmedRecordingState(false)
+         } else {
+@@ -115,7 +123,13 @@ class NetworkCaptureService: NetworkCaptureServiceProtocol {
+         try await prepareForControl()
+         if vpnManager.isConnected {
+             recordingState = .unknown
+-            applyConfirmedRecordingState(try await queryRecordingState())
++            do {
++                applyConfirmedRecordingState(try await queryRecordingState())
++            } catch {
++                // Same rule as refreshRecordingState: a read-only query never substitutes the
++                // published snapshot here; the caller decides whether it may stand in.
++                throw error
++            }
+             return
+         }
+         try setRecordingRequested(false)
+@@ -232,20 +246,47 @@ class NetworkCaptureService: NetworkCaptureServiceProtocol {
+         throw lastError
+     }
+ 
+-    private func decodeRecordingState(_ data: Data?) throws -> Bool {
+-        guard let data,
+-              let response = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+-            throw ServiceError.recordingStateUnconfirmed
+-        }
++    /// Applies a decoded reply, refusing one that predates the last applied generation.
++    /// A delayed reply from an earlier toggle can no longer move the state backwards.
++    private func applyReply(_ response: [String: Any]) throws -> Bool {
+         if response["transitioning"] as? Bool == true {
+             throw ServiceError.transitionInProgress
+         }
+         guard let recording = response["recording"] as? Bool else {
+             throw ServiceError.recordingStateUnconfirmed
+         }
++        if let generation = response["generation"] as? Int,
++           generation < lastAppliedGeneration {
++            // Stale reply: report the state we already know instead of downgrading it.
++            return recordingState == .recording
++        }
++        if let generation = response["generation"] as? Int {
++            lastAppliedGeneration = generation
++        }
+         return recording
+     }
+ 
++    private func decodeRecordingState(_ data: Data?) throws -> Bool {
++        guard let data,
++              let response = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
++            throw ServiceError.recordingStateUnconfirmed
++        }
++        return try applyReply(response)
++    }
++
++    /// Adopts the extension's published snapshot when it is fresh. Reading a file cannot change
++    /// state, so a caller may use this to resolve an unconfirmed read-only query without
++    /// re-sending a start/stop intent the user did not choose.
++    ///
++    /// - Returns: `true` when a fresh snapshot was adopted.
++    @discardableResult
++    func adoptPublishedSnapshot() -> Bool {
++        guard let snapshot = RecordingSnapshotStore.load() else { return false }
++        guard Date().timeIntervalSince(snapshot.updatedAt) < 15 else { return false }
++        applyConfirmedRecordingState(snapshot.isRecording)
++        return true
++    }
++
+     private func confirmRecordingState(_ expected: Bool) async throws {
+         let requestID = UUID().uuidString
+         let initialError: Error
+diff --git a/Trace/ViewModels/CaptureViewModel.swift b/Trace/ViewModels/CaptureViewModel.swift
+index 5171b60..415e2ad 100644
+--- a/Trace/ViewModels/CaptureViewModel.swift
++++ b/Trace/ViewModels/CaptureViewModel.swift
+@@ -1546,7 +1546,13 @@ final class CaptureViewModel: ObservableObject {
+             isCaptureTransitioning = false
+             updateWidget()
+         }
+-        try await captureService.refreshRecordingState()
++        do {
++            try await captureService.refreshRecordingState()
++        } catch {
++            // An unconfirmed read resolves from the extension's published snapshot instead of
++            // prompting the user or re-sending an intent they did not choose.
++            guard captureService.adoptPublishedSnapshot() else { throw error }
++        }
+         if captureService.isCapturing { adoptActiveSessionIfNeeded() }
+     }
+ 
+@@ -1844,6 +1850,7 @@ final class CaptureViewModel: ObservableObject {
+         recoveryTask = Task { [weak self] in
+             guard let self else { return }
+             guard await self.waitForVPNStatusResolution(), !Task.isCancelled else { return }
++            self.repairUnattributedRequests()
+             self.recoverInterruptedSessions()
+         }
+     }
+@@ -1859,6 +1866,23 @@ final class CaptureViewModel: ObservableObject {
+         }
+     }
+ 
++    /// Files request rows that older builds stored without a session identity.
++    ///
++    /// Runs at most once per database (`storage_metadata` marker), touches nothing but the
++    /// session identity of those rows, and is skipped entirely when the database or its
++    /// backup is unavailable. It must run whether or not the service is running: the rows
++    /// are already on disk either way, and the write is guarded by the database lock.
++    private func repairUnattributedRequests() {
++        guard ownsCaptureLifecycle else { return }
++        let report = UnattributedRequestMigration.run(storage: storage)
++        if let report {
++            CoreLog.storage.info(
++                "event=storage.session_migration outcome=reported attributed=\(report.attributedRows) skipped=\(report.skippedRows)"
++            )
++            loadSessions()
++        }
++    }
++
+     private func recoverInterruptedSessions() {
+         guard VPNManager.shared.isDefinitelyStopped else {
+             if isCapturing { adoptActiveSessionIfNeeded() }
+diff --git a/Trace/Views/NetworkView.swift b/Trace/Views/NetworkView.swift
+index cff23bf..bfd330b 100644
+--- a/Trace/Views/NetworkView.swift
++++ b/Trace/Views/NetworkView.swift
+@@ -253,31 +253,33 @@ struct NetworkView: View {
+                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+             }
+             BottomActionBar(
+-            isCapturing: viewModel.isCapturing,
+-            isServiceRunning: viewModel.isServiceRunning,
+-            isStateUnknown: viewModel.isRecordingStateUnknown,
+-            isTransitioning: viewModel.isCaptureTransitioning,
+-            onToggleCapture: {
+-                toastMessage = nil
+-                Task {
+-                    do {
+-                        if viewModel.isRecordingStateUnknown {
+-                            try await viewModel.refreshCaptureState()
+-                        } else {
+-                            try await viewModel.setCaptureEnabled(!viewModel.isCapturing)
+-                        }
+-                    } catch {
+-                        if let vpnError = error as? VPNError, vpnError == .notConfigured {
+-                            showingVPNSetupAlert = true
+-                        } else {
+-                            toastMessage = error.localizedDescription
++                isCapturing: viewModel.isCapturing,
++                isServiceRunning: viewModel.isServiceRunning,
++                isStateUnknown: viewModel.isRecordingStateUnknown,
++                isTransitioning: viewModel.isCaptureTransitioning,
++                onToggleCapture: {
++                    toastMessage = nil
++                    Task {
++                        do {
++                            // An unknown state is resolved by reading the extension's snapshot,
++                            // never by re-sending a start/stop intent the user did not choose.
++                            if viewModel.isRecordingStateUnknown {
++                                try await viewModel.refreshCaptureState()
++                            } else {
++                                try await viewModel.setCaptureEnabled(!viewModel.isCapturing)
++                            }
++                        } catch {
++                            if let vpnError = error as? VPNError, vpnError == .notConfigured {
++                                showingVPNSetupAlert = true
++                            } else {
++                                toastMessage = error.localizedDescription
++                            }
+                         }
+                     }
++                },
++                onNewRequest: {
++                    showingRequestBuilder = true
+                 }
+-            },
+-            onNewRequest: {
+-                showingRequestBuilder = true
+-            }
+             )
+         }
+         .padding(.horizontal)
+diff --git a/Trace/Views/Settings/MCPView.swift b/Trace/Views/Settings/MCPView.swift
+index 7309c60..25b2ecc 100644
+--- a/Trace/Views/Settings/MCPView.swift
++++ b/Trace/Views/Settings/MCPView.swift
+@@ -27,7 +27,7 @@ struct MCPView: View {
+         let stored = TraceMCPPreferences.load()
+         _preferences = State(initialValue: stored)
+         _portText = State(initialValue: String(stored.port))
+-        _snapshot = State(initialValue: TraceMCPServer.shared.runtimeSnapshot)
++        _snapshot = State(initialValue: TraceMCPStatusStore.loadLastSnapshot() ?? .offline)
+     }
+ 
+     var body: some View {
+@@ -177,7 +177,7 @@ struct MCPView: View {
+     private func toggle(_ enabled: Bool) {
+         preferences.enabled = enabled
+         preferences.save()
+-        lifecycle.refresh(notifyExtension: true)
++        lifecycle.applyPreferences { $0.enabled = enabled }
+         refresh()
+     }
+ 
+@@ -189,7 +189,7 @@ struct MCPView: View {
+         }
+         preferences.port = port
+         preferences.save()
+-        lifecycle.refresh(notifyExtension: true)
++        lifecycle.applyPreferences { $0.port = port }
+         portText = String(preferences.port)
+         refresh()
+     }
+@@ -203,18 +203,18 @@ struct MCPView: View {
+     }
+ 
+     private func refresh() {
+-        var current = TraceMCPServer.shared.runtimeSnapshot
+-        // A persisted successful self-test is not evidence that the old listener is alive.
+-        if VPNManager.shared.isConnected,
+-           let url = TraceMCPStatusStore.hostFileURL("extension"),
+-           let data = try? Data(contentsOf: url),
+-           let stored = try? JSONDecoder().decode(TraceMCPRuntimeSnapshot.self, from: data),
+-           stored.host == "extension", stored.port == preferences.port,
+-           let updated = ISO8601DateFormatter().date(from: stored.updatedAt),
+-           (0 ... 12).contains(Date().timeIntervalSince(updated)) {
+-            current = stored
++        // The extension is the only listener, so only its snapshot counts. A stale file
++        // from a previous run must not be shown as a live service.
++        guard let url = TraceMCPStatusStore.hostFileURL("extension"),
++              let data = try? Data(contentsOf: url),
++              let stored = try? JSONDecoder().decode(TraceMCPRuntimeSnapshot.self, from: data),
++              stored.host == "extension", stored.port == preferences.port,
++              let updated = ISO8601DateFormatter().date(from: stored.updatedAt),
++              (0 ... 12).contains(Date().timeIntervalSince(updated)) else {
++            snapshot = .offline
++            return
+         }
+-        snapshot = current
++        snapshot = stored
+     }
+ 
+     @MainActor
+diff --git a/TraceCore/Config/CaptureRecordingState.swift b/TraceCore/Config/CaptureRecordingState.swift
+index f80a285..a3b0275 100644
 --- a/TraceCore/Config/CaptureRecordingState.swift
 +++ b/TraceCore/Config/CaptureRecordingState.swift
 @@ -1,57 +1,173 @@
@@ -203,254 +473,11 @@
 +        }
 +    }
  }
---- a/Trace/Services/NetworkCaptureService.swift
-+++ b/Trace/Services/NetworkCaptureService.swift
-@@ -63,6 +63,8 @@
-     private let saveConfiguration: (CaptureConfiguration) throws -> Void
-     private let waitForRecordingRetry: () async throws -> Void
-     private var operationInProgress = false
-+    /// Highest generation accepted from the extension. A reply older than this is stale.
-+    private var lastAppliedGeneration = 0
-     @Published private(set) var recordingState: RecordingState
- 
-     var isCapturing: Bool { vpnManager.isConnected && recordingState == .recording }
-@@ -99,7 +101,16 @@
-         try await prepareForControl()
-         if vpnManager.isConnected {
-             do { applyConfirmedRecordingState(try await queryRecordingState()) }
--            catch { recordingState = .unknown; throw error }
-+            catch {
-+                // A lost reply must not degrade to "unknown" when the extension's own
-+                // snapshot is fresh enough to answer the question.
-+                if let confirmed = recordingStateFromSnapshot() {
-+                    applyConfirmedRecordingState(confirmed)
-+                } else {
-+                    recordingState = .unknown
-+                    throw error
-+                }
-+            }
-         } else if vpnManager.isDefinitelyStopped {
-             applyConfirmedRecordingState(false)
-         } else {
-@@ -115,7 +126,15 @@
-         try await prepareForControl()
-         if vpnManager.isConnected {
-             recordingState = .unknown
--            applyConfirmedRecordingState(try await queryRecordingState())
-+            do {
-+                applyConfirmedRecordingState(try await queryRecordingState())
-+            } catch {
-+                if let confirmed = recordingStateFromSnapshot() {
-+                    applyConfirmedRecordingState(confirmed)
-+                } else {
-+                    throw error
-+                }
-+            }
-             return
-         }
-         try setRecordingRequested(false)
-@@ -232,20 +251,42 @@
-         throw lastError
-     }
- 
--    private func decodeRecordingState(_ data: Data?) throws -> Bool {
--        guard let data,
--              let response = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
--            throw ServiceError.recordingStateUnconfirmed
--        }
-+    /// Applies a decoded reply, refusing one that predates the last applied generation.
-+    /// A delayed reply from an earlier toggle can no longer move the state backwards.
-+    private func applyReply(_ response: [String: Any]) throws -> Bool {
-         if response["transitioning"] as? Bool == true {
-             throw ServiceError.transitionInProgress
-         }
-         guard let recording = response["recording"] as? Bool else {
-             throw ServiceError.recordingStateUnconfirmed
-         }
-+        if let generation = response["generation"] as? Int,
-+           generation < lastAppliedGeneration {
-+            // Stale reply: report the state we already know instead of downgrading it.
-+            return recordingState == .recording
-+        }
-+        if let generation = response["generation"] as? Int {
-+            lastAppliedGeneration = generation
-+        }
-         return recording
-     }
- 
-+    private func decodeRecordingState(_ data: Data?) throws -> Bool {
-+        guard let data,
-+              let response = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-+            throw ServiceError.recordingStateUnconfirmed
-+        }
-+        return try applyReply(response)
-+    }
-+
-+    /// Fallback used when the extension's reply is unavailable but its published snapshot
-+    /// is fresh. Reading a file cannot change state, so this is always safe to attempt.
-+    private func recordingStateFromSnapshot() -> Bool? {
-+        guard let snapshot = RecordingSnapshotStore.load() else { return nil }
-+        guard Date().timeIntervalSince(snapshot.updatedAt) < 15 else { return nil }
-+        return snapshot.isRecording
-+    }
-+
-     private func confirmRecordingState(_ expected: Bool) async throws {
-         let requestID = UUID().uuidString
-         let initialError: Error
---- a/Trace/ViewModels/CaptureViewModel.swift
-+++ b/Trace/ViewModels/CaptureViewModel.swift
-@@ -1844,6 +1844,7 @@
-         recoveryTask = Task { [weak self] in
-             guard let self else { return }
-             guard await self.waitForVPNStatusResolution(), !Task.isCancelled else { return }
-+            self.repairUnattributedRequests()
-             self.recoverInterruptedSessions()
-         }
-     }
-@@ -1859,6 +1860,23 @@
-         }
-     }
- 
-+    /// Files request rows that older builds stored without a session identity.
-+    ///
-+    /// Runs at most once per database (`storage_metadata` marker), touches nothing but the
-+    /// session identity of those rows, and is skipped entirely when the database or its
-+    /// backup is unavailable. It must run whether or not the service is running: the rows
-+    /// are already on disk either way, and the write is guarded by the database lock.
-+    private func repairUnattributedRequests() {
-+        guard ownsCaptureLifecycle else { return }
-+        let report = UnattributedRequestMigration.run(storage: storage)
-+        if let report {
-+            CoreLog.storage.info(
-+                "event=storage.session_migration outcome=reported attributed=\(report.attributedRows) skipped=\(report.skippedRows)"
-+            )
-+            loadSessions()
-+        }
-+    }
-+
-     private func recoverInterruptedSessions() {
-         guard VPNManager.shared.isDefinitelyStopped else {
-             if isCapturing { adoptActiveSessionIfNeeded() }
---- a/Trace/Views/NetworkView.swift
-+++ b/Trace/Views/NetworkView.swift
-@@ -253,31 +253,33 @@
-                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-             }
-             BottomActionBar(
--            isCapturing: viewModel.isCapturing,
--            isServiceRunning: viewModel.isServiceRunning,
--            isStateUnknown: viewModel.isRecordingStateUnknown,
--            isTransitioning: viewModel.isCaptureTransitioning,
--            onToggleCapture: {
--                toastMessage = nil
--                Task {
--                    do {
--                        if viewModel.isRecordingStateUnknown {
--                            try await viewModel.refreshCaptureState()
--                        } else {
--                            try await viewModel.setCaptureEnabled(!viewModel.isCapturing)
--                        }
--                    } catch {
--                        if let vpnError = error as? VPNError, vpnError == .notConfigured {
--                            showingVPNSetupAlert = true
--                        } else {
--                            toastMessage = error.localizedDescription
-+                isCapturing: viewModel.isCapturing,
-+                isServiceRunning: viewModel.isServiceRunning,
-+                isStateUnknown: viewModel.isRecordingStateUnknown,
-+                isTransitioning: viewModel.isCaptureTransitioning,
-+                onToggleCapture: {
-+                    toastMessage = nil
-+                    Task {
-+                        do {
-+                            // An unknown state is resolved by reading the extension's snapshot,
-+                            // never by re-sending a start/stop intent the user did not choose.
-+                            if viewModel.isRecordingStateUnknown {
-+                                try await viewModel.refreshCaptureState()
-+                            } else {
-+                                try await viewModel.setCaptureEnabled(!viewModel.isCapturing)
-+                            }
-+                        } catch {
-+                            if let vpnError = error as? VPNError, vpnError == .notConfigured {
-+                                showingVPNSetupAlert = true
-+                            } else {
-+                                toastMessage = error.localizedDescription
-+                            }
-                         }
-                     }
-+                },
-+                onNewRequest: {
-+                    showingRequestBuilder = true
-                 }
--            },
--            onNewRequest: {
--                showingRequestBuilder = true
--            }
-             )
-         }
-         .padding(.horizontal)
---- a/Trace/Views/Settings/MCPView.swift
-+++ b/Trace/Views/Settings/MCPView.swift
-@@ -27,7 +27,7 @@
-         let stored = TraceMCPPreferences.load()
-         _preferences = State(initialValue: stored)
-         _portText = State(initialValue: String(stored.port))
--        _snapshot = State(initialValue: TraceMCPServer.shared.runtimeSnapshot)
-+        _snapshot = State(initialValue: TraceMCPStatusStore.loadLastSnapshot() ?? .offline)
-     }
- 
-     var body: some View {
-@@ -177,7 +177,7 @@
-     private func toggle(_ enabled: Bool) {
-         preferences.enabled = enabled
-         preferences.save()
--        lifecycle.refresh(notifyExtension: true)
-+        lifecycle.applyPreferences { $0.enabled = enabled }
-         refresh()
-     }
- 
-@@ -189,7 +189,7 @@
-         }
-         preferences.port = port
-         preferences.save()
--        lifecycle.refresh(notifyExtension: true)
-+        lifecycle.applyPreferences { $0.port = port }
-         portText = String(preferences.port)
-         refresh()
-     }
-@@ -203,18 +203,18 @@
-     }
- 
-     private func refresh() {
--        var current = TraceMCPServer.shared.runtimeSnapshot
--        // A persisted successful self-test is not evidence that the old listener is alive.
--        if VPNManager.shared.isConnected,
--           let url = TraceMCPStatusStore.hostFileURL("extension"),
--           let data = try? Data(contentsOf: url),
--           let stored = try? JSONDecoder().decode(TraceMCPRuntimeSnapshot.self, from: data),
--           stored.host == "extension", stored.port == preferences.port,
--           let updated = ISO8601DateFormatter().date(from: stored.updatedAt),
--           (0 ... 12).contains(Date().timeIntervalSince(updated)) {
--            current = stored
-+        // The extension is the only listener, so only its snapshot counts. A stale file
-+        // from a previous run must not be shown as a live service.
-+        guard let url = TraceMCPStatusStore.hostFileURL("extension"),
-+              let data = try? Data(contentsOf: url),
-+              let stored = try? JSONDecoder().decode(TraceMCPRuntimeSnapshot.self, from: data),
-+              stored.host == "extension", stored.port == preferences.port,
-+              let updated = ISO8601DateFormatter().date(from: stored.updatedAt),
-+              (0 ... 12).contains(Date().timeIntervalSince(updated)) else {
-+            snapshot = .offline
-+            return
-         }
--        snapshot = current
-+        snapshot = stored
-     }
- 
-     @MainActor
+diff --git a/TraceProxy/MITM/MITMProxyServer.swift b/TraceProxy/MITM/MITMProxyServer.swift
+index 3ff5f08..8545365 100644
 --- a/TraceProxy/MITM/MITMProxyServer.swift
 +++ b/TraceProxy/MITM/MITMProxyServer.swift
-@@ -50,10 +50,19 @@
+@@ -50,10 +50,19 @@ public class MITMProxyServer: @unchecked Sendable {
      private var logSampler = LogSampler()
      private var samplingSequence: Int = 0
  
@@ -471,7 +498,7 @@
          queue.setSpecific(key: queueKey, value: ())
      }
  
-@@ -413,33 +422,40 @@
+@@ -413,33 +422,40 @@ public class MITMProxyServer: @unchecked Sendable {
              )
              return
          }
@@ -522,9 +549,11 @@
              }
          } catch {
              ProxyLog.mitm.error("event=proxy.request_saved outcome=failure error=\(error.localizedDescription, privacy: .public)")
+diff --git a/TraceVPN/Providers/PacketTunnelProvider+Messaging.swift b/TraceVPN/Providers/PacketTunnelProvider+Messaging.swift
+index 7d06688..f88f357 100644
 --- a/TraceVPN/Providers/PacketTunnelProvider+Messaging.swift
 +++ b/TraceVPN/Providers/PacketTunnelProvider+Messaging.swift
-@@ -54,6 +54,9 @@
+@@ -54,6 +54,9 @@ extension PacketTunnelProvider {
      ) async {
          switch message.command {
          case .refreshMCP:
@@ -534,7 +563,7 @@
              TraceMCPBootstrap.startRetryingIfEnabled(host: "extension")
              let preferences = TraceMCPPreferences.load()
              completionHandler.call(try? JSONSerialization.data(withJSONObject: [
-@@ -88,11 +91,16 @@
+@@ -88,11 +91,16 @@ extension PacketTunnelProvider {
                  let runtimeConfiguration = await loadTunnelProviderConfiguration(captureConfiguration: capture)
                  await syncRecordingState(using: runtimeConfiguration)
              }
@@ -554,7 +583,7 @@
              ]
              if let expected = requestedRecording {
                  let outcome = recording == expected ? "applied" : "rejected"
-@@ -173,7 +181,7 @@
+@@ -173,7 +181,7 @@ extension PacketTunnelProvider {
  
      /// Toggle persistence only: do not reset packet forwarding, active sockets or the MCP listener.
      func syncRecordingState(using configuration: TunnelProviderConfiguration) async {
@@ -563,7 +592,7 @@
          await syncCaptureSettings(using: configuration)
          let writer = createPacketCaptureWriterIfNeeded(enabled: configuration.packetCaptureEnabled)
          await runtimeState.updatePacketCaptureSettings(
-@@ -183,16 +191,47 @@
+@@ -183,16 +191,47 @@ extension PacketTunnelProvider {
          )
          if !configuration.capture.isRecordingEnabled {
              captureSessionCoordinator.finalize(endReason: .userStopped)
@@ -616,9 +645,11 @@
      }
  
      func refreshCaptureConfiguration() async {
+diff --git a/TraceVPN/Providers/PacketTunnelProvider.swift b/TraceVPN/Providers/PacketTunnelProvider.swift
+index 219f7d4..5fc2178 100644
 --- a/TraceVPN/Providers/PacketTunnelProvider.swift
 +++ b/TraceVPN/Providers/PacketTunnelProvider.swift
-@@ -248,7 +248,7 @@
+@@ -248,7 +248,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
          currentCaptureMode = runtimeConfiguration.captureMode
  
          // Starting only the network service must never create a phantom capture record.
@@ -627,7 +658,7 @@
  
          await HardeningConfig.shared.logCurrentConfig()
  
-@@ -485,6 +485,7 @@
+@@ -485,6 +485,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                  )
                  await runtimeState.stopPacketFlow()
                  captureSessionCoordinator.finalize(endReason: .appTerminated)
@@ -635,7 +666,7 @@
                  eventLogQueue.sync {
                      eventLogWriter?.close()
                      eventLogWriter = nil
-@@ -509,6 +510,7 @@
+@@ -509,6 +510,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                  )
                  await runtimeState.stopPacketFlow()
                  captureSessionCoordinator.finalize(endReason: .appTerminated)
