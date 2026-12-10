@@ -77,7 +77,7 @@ public enum UnattributedRequestMigration {
 
         let totalBefore = (try? pool.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM network_requests") }) ?? 0
 
-        let path = pool.path ?? "<unavailable>"
+        let path = pool.path
         // Nothing to repair. Record completion so the scan is never repeated.
         guard !rows.isEmpty else {
             writeReport(Report(
@@ -209,7 +209,7 @@ public enum UnattributedRequestMigration {
 
     /// Copies the database file next to itself. Returns the destination on success.
     private static func makeBackup(of pool: DatabasePool) -> URL? {
-        guard let poolPath = pool.path else { return nil }
+        let poolPath = pool.path
         let source = URL(fileURLWithPath: poolPath)
         let backups = source.deletingLastPathComponent().appendingPathComponent("backups", isDirectory: true)
         do {
