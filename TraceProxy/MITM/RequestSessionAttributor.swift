@@ -17,6 +17,19 @@ import TraceCore
 public protocol CapturedSessionIdentifying: AnyObject, Sendable {
     /// The session a request must be filed under, or `nil` when recording is off.
     func sessionID(forRequestStartedAt timestamp: Date) -> UUID?
+
+    /// Returns the request with its session identity filled in, or `nil` when the
+    /// request must not be stored at all.
+    func attributed(_ request: NetworkRequest) -> NetworkRequest?
+}
+
+extension CapturedSessionIdentifying {
+    public func attributed(_ request: NetworkRequest) -> NetworkRequest? {
+        guard let sessionID = sessionID(forRequestStartedAt: request.timestamp) else { return nil }
+        var attributed = request
+        attributed.sessionId = sessionID
+        return attributed
+    }
 }
 
 /// Default implementation backed by the shared recording state machine and session registry.
@@ -39,14 +52,5 @@ public final class CapturedSessionAttributor: CapturedSessionIdentifying, @unche
         guard admission.allows(startedAt: timestamp) else { return nil }
         guard case let .attributed(id) = registry.attribution() else { return nil }
         return UUID(uuidString: id)
-    }
-
-    /// Returns the request with its session identity filled in, or `nil` when the
-    /// request must not be stored at all.
-    public func attributed(_ request: NetworkRequest) -> NetworkRequest? {
-        guard let sessionID = sessionID(forRequestStartedAt: request.timestamp) else { return nil }
-        var attributed = request
-        attributed.sessionId = sessionID
-        return attributed
     }
 }

@@ -63,12 +63,16 @@ public enum UnattributedRequestMigration {
             return nil
         }
 
-        let rows = (try? pool.read { db in
+        let rows: [(id: String, timestamp: Date)] = (try? pool.read { db in
             try Row.fetchAll(db, sql: """
                 SELECT id, timestamp FROM network_requests
                 WHERE session_id IS NULL OR session_id = ''
                 ORDER BY timestamp ASC, id ASC
-                """)
+                """).map { row in
+                let id: String = row["id"]
+                let timestampValue: Double = row["timestamp"]
+                return (id: id, timestamp: Date(timeIntervalSince1970: timestampValue))
+            }
         }) ?? []
 
         let totalBefore = (try? pool.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM network_requests") }) ?? 0
@@ -189,7 +193,7 @@ public enum UnattributedRequestMigration {
         let decoder = JSONCoding.makeDecoder()
         var intervals: [Interval] = []
         for row in rows {
-            guard let id: String = row["id"] else { continue }
+            let id: String = row["id"]
             let start = Date(timeIntervalSince1970: (row["start_time"] as? Double) ?? 0)
             var end = start
             if let payload: Data = row["payload"],
