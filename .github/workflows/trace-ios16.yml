@@ -156,6 +156,12 @@ jobs:
           git diff --check
           git diff --stat | tee ci-logs/post-patches.log
 
+      - name: Assemble MCP server sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh ci/assemble_mcp_sources.sh | tee ci-logs/mcp-sources.log
+
       - name: Apply recording control and state layer rewrite
         shell: bash
         run: |
@@ -164,12 +170,6 @@ jobs:
           git apply ci/ios16-recording-core.patch
           git diff --check
           git diff --stat | tee ci-logs/recording-core.log
-
-      - name: Assemble MCP server sources
-        shell: bash
-        run: |
-          set -euo pipefail
-          sh ci/assemble_mcp_sources.sh | tee ci-logs/mcp-sources.log
 
       - name: Assemble Simplified Chinese localization
         shell: bash

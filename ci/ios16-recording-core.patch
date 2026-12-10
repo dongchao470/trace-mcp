@@ -674,3 +674,92 @@ index 219f7d4..5fc2178 100644
                  eventLogQueue.sync {
                      eventLogWriter?.close()
                      eventLogWriter = nil
+--- a/Trace/Services/AppMCPServiceCoordinator.swift
++++ b/Trace/Services/AppMCPServiceCoordinator.swift
+@@ -4,7 +4,12 @@
+ import TraceCore
+ import TraceFeatures
+ 
+-/// Owns only the app listener. Never starts a VPN or changes the recording preference.
++/// Owns no listener. The tunnel extension is the single MCP host.
++///
++/// Discussion: The app and the extension used to each bind `127.0.0.1:6180`, so which
++/// process answered a request depended on timing, and the two overwrote each other's
++/// status file. The app now only persists preferences and asks the extension to apply
++/// them; it reports the extension's published state instead of a local listener.
+ @MainActor
+ final class AppMCPServiceCoordinator: ObservableObject {
+     static let shared = AppMCPServiceCoordinator()
+@@ -26,6 +31,7 @@
+         refresh()
+     }
+ 
++    /// Re-reads the extension's published state. Never binds a port.
+     func refresh(notifyExtension: Bool = false) {
+         generation += 1
+         let request = generation
+@@ -33,42 +39,44 @@
+         lastError = nil
+         guard isForeground else {
+             isChecking = false
+-            TraceMCPServer.shared.stop()
+             return
+         }
+         let preferences = TraceMCPPreferences.load()
+-        if !preferences.enabled { TraceMCPServer.shared.stop() }
+-        // Unknown/connecting/reasserting must not be mistaken for a stopped extension.
+-        if !VPNManager.shared.isDefinitelyStopped { TraceMCPServer.shared.stop() }
++        guard notifyExtension, VPNManager.shared.isConnected else {
++            isChecking = false
++            return
++        }
+         isChecking = true
+         reconciliation = Task { [weak self] in
+             guard let self else { return }
+             do {
+                 try await VPNManager.shared.prepareForControl()
+                 guard !Task.isCancelled, request == self.generation, self.isForeground else { return }
+-                if VPNManager.shared.isConnected, notifyExtension {
+-                    let data = try await VPNManager.shared.sendMessage(["command": "refreshMCP"])
+-                    guard !Task.isCancelled, request == self.generation else { return }
+-                    guard let data,
+-                          let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+-                          reply["enabled"] as? Bool == preferences.enabled,
+-                          reply["port"] as? Int == Int(preferences.port) else {
+-                        throw NSError(domain: "TraceMCP", code: 1, userInfo: [NSLocalizedDescriptionKey:
+-                            "MCP 设置已保存，但尚未确认扩展应用；请核对状态，不要重复启停网络服务。"])
+-                    }
++                // Tells the extension the preferences changed. The reply confirms the
++                // settings were applied; the listener itself stays owned by the extension.
++                let data = try await VPNManager.shared.sendMessage(["command": "refreshMCP"])
++                guard !Task.isCancelled, request == self.generation else { return }
++                guard let data,
++                      let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any],
++                      reply["enabled"] as? Bool == preferences.enabled,
++                      reply["port"] as? Int == Int(preferences.port) else {
++                    throw NSError(domain: "TraceMCP", code: 1, userInfo: [NSLocalizedDescriptionKey:
++                        "MCP 设置已保存，但尚未确认扩展应用；请核对状态，不要重复启停网络服务。"])
+                 }
+                 self.isChecking = false
+-                if VPNManager.shared.isDefinitelyStopped, preferences.enabled {
+-                    TraceMCPBootstrap.startRetryingIfEnabled(host: "app")
+-                } else {
+-                    TraceMCPServer.shared.stop()
+-                }
+             } catch {
+                 guard !Task.isCancelled, request == self.generation else { return }
+                 self.isChecking = false
+                 self.lastError = error.localizedDescription
+-                TraceMCPServer.shared.stop()
+             }
+         }
+     }
++
++    /// Applies a preference change: persist it, then let the extension own the listener.
++    func applyPreferences(_ update: (inout TraceMCPPreferences) -> Void) {
++        var preferences = TraceMCPPreferences.load()
++        update(&preferences)
++        preferences.save()
++        refresh(notifyExtension: true)
++    }
+ }
