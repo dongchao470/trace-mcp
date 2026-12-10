@@ -1,0 +1,645 @@
+--- a/TraceCore/Config/CaptureRecordingState.swift
++++ b/TraceCore/Config/CaptureRecordingState.swift
+@@ -1,57 +1,173 @@
+ import Foundation
+ 
+-/// Process-local recording window. The tunnel updates it before acknowledging a toggle.
+-/// Persisting under this lock makes Stop a barrier for queued capture database writes.
++/// Process-local recording window and the single write barrier for capture storage.
++///
++/// Discussion: This type is the one gate every captured request passes through. It used
++/// to own its own `startedAt` value, which let the recording flag and the session identity
++/// disagree: the gate could be open while no session was resolved, producing request rows
++/// with an empty `session_id` that the home list never shows. The shared gate now reads
++/// the same `RecordingStateMachine` that owns the session identity, so admission and
++/// attribution are always decided by one consistent snapshot. Standalone instances keep
++/// their own boundary, because the regression harness drives them directly.
++///
++/// In-flight writes: every write admitted here is registered before its admission check
++/// and released when it finishes. A stop therefore waits for writes that were already
++/// admitted, while a write whose admission check runs after the gate closed registers
++/// briefly and performs no work.
++///
+ /// Manual requests, replay results and browsing deliberately do not use this gate.
+ public final class CaptureRecordingState: @unchecked Sendable {
+-    public static let shared = CaptureRecordingState(enabled: false)
++    public static let shared = CaptureRecordingState.makeShared()
+ 
+-    private let lock = NSLock()
+-    private var startedAt: Date?
+-    private var serviceStopping = false
++    /// Guards the standalone boundary, the service latch and the in-flight write count.
++    private let condition = NSCondition()
++    private var fallbackStartedAt: Date?
++    /// Set by `endService`; a queued start from before the service stopped must not reopen the gate.
++    private var serviceStopped = true
++    private var pendingWrites = 0
++    private var drainWaiters: [CheckedContinuation<Void, Never>] = []
+ 
+-    public init(enabled: Bool = true, startedAt: Date = .distantPast) {
+-        self.startedAt = enabled ? startedAt : nil
++    /// Authoritative state for the shared instance, or `nil` for a standalone instance.
++    private let stateMachine: RecordingStateMachine?
++
++    public convenience init(enabled: Bool = true, startedAt: Date = .distantPast) {
++        self.init(enabled: enabled, startedAt: startedAt, stateMachine: nil)
++    }
++
++    /// The shared gate reads the extension's state machine, so it can never disagree
++    /// with the session identity that requests are filed under.
++    private static func makeShared() -> CaptureRecordingState {
++        CaptureRecordingState(enabled: false, startedAt: .distantPast, stateMachine: RecordingControl.shared.stateMachine)
++    }
++
++    private init(enabled: Bool, startedAt: Date, stateMachine: RecordingStateMachine?) {
++        fallbackStartedAt = enabled ? startedAt : nil
++        serviceStopped = !enabled
++        self.stateMachine = stateMachine
+     }
+ 
+     public var isRecording: Bool {
+-        lock.lock()
+-        defer { lock.unlock() }
+-        return startedAt != nil
++        guard let stateMachine else {
++            condition.lock()
++            defer { condition.unlock() }
++            return fallbackStartedAt != nil
++        }
++        return stateMachine.isRecording
+     }
+ 
++    /// The tunnel came up. Recording does not resume implicitly: the provider must resolve
++    /// a capture session and start the machine explicitly.
+     public func beginService() {
+-        lock.lock()
+-        serviceStopping = false
+-        startedAt = nil
+-        lock.unlock()
++        condition.lock()
++        serviceStopped = false
++        condition.unlock()
++        stateMachine?.reset(reason: .serviceStopped)
+     }
+ 
++    /// The tunnel went away. The gate closes at once and stays closed until the service
++    /// starts again; queued writes were drained by the stop path before this point.
+     public func endService() {
+-        lock.lock()
+-        serviceStopping = true
+-        startedAt = nil
+-        lock.unlock()
++        condition.lock()
++        fallbackStartedAt = nil
++        serviceStopped = true
++        condition.unlock()
++        stateMachine?.reset(reason: .serviceStopped)
+     }
+ 
+-    public func setRecording(_ enabled: Bool, startedAt: Date = Date()) {
+-        lock.lock()
+-        self.startedAt = enabled && !serviceStopping ? startedAt : nil
+-        lock.unlock()
++    /// Closes or opens the recording window.
++    ///
++    /// For the shared gate this is deliberately asymmetric: stopping is always honoured,
++    /// but starting is refused, because a session identity is required and only the
++    /// tunnel provider can resolve one. The provider starts the machine through
++    /// `RecordingControl.shared.stateMachine.start(sessionID:startedAt:)` instead.
++    ///
++    /// - Returns: `true` when the requested state is now in effect.
++    @discardableResult
++    public func setRecording(_ enabled: Bool, startedAt: Date = Date()) -> Bool {
++        guard let stateMachine else {
++            condition.lock()
++            defer { condition.unlock() }
++            if !enabled {
++                fallbackStartedAt = nil
++                waitForPendingWritesLocked()
++                return true
++            }
++            // A start queued before the service stopped must not reopen the gate.
++            guard !serviceStopped else { return false }
++            fallbackStartedAt = startedAt
++            return true
++        }
++        if enabled { return stateMachine.isRecording }
++        stateMachine.reset(reason: .userStopped)
++        return !stateMachine.isRecording
+     }
+ 
+     /// A response / stream opened before this recording interval cannot leak into the new one.
+     public func allows(startedAt timestamp: Date) -> Bool {
+-        lock.lock()
+-        defer { lock.unlock() }
+-        return startedAt.map { timestamp >= $0 } ?? false
++        guard let stateMachine else {
++            condition.lock()
++            defer { condition.unlock() }
++            return fallbackStartedAt.map { timestamp >= $0 } ?? false
++        }
++        guard let admission = stateMachine.admission() else { return false }
++        return admission.allows(startedAt: timestamp)
+     }
+ 
++    /// Runs `action` only while the recording window admits `timestamp`.
++    ///
++    /// Registration happens before the admission check, so a concurrent stop always waits
++    /// for a write that was already admitted and never observes an unregistered write.
+     @discardableResult
+     public func withRecording<T>(startedAt timestamp: Date, _ action: () throws -> T) rethrows -> T? {
+-        lock.lock()
+-        defer { lock.unlock() }
+-        guard let boundary = startedAt, timestamp >= boundary else { return nil }
++        beginWrite()
++        defer { endWrite() }
++        guard allows(startedAt: timestamp) else { return nil }
+         return try action()
+     }
++
++    // MARK: - In-flight write tracking
++
++    private func beginWrite() {
++        condition.lock()
++        pendingWrites += 1
++        condition.unlock()
++    }
++
++    private func endWrite() {
++        condition.lock()
++        pendingWrites -= 1
++        var waiters: [CheckedContinuation<Void, Never>] = []
++        if pendingWrites == 0 {
++            waiters = drainWaiters
++            drainWaiters.removeAll()
++            condition.broadcast()
++        }
++        condition.unlock()
++        waiters.forEach { $0.resume() }
++    }
++
++    /// Blocks until every admitted write has finished. Called with the lock held.
++    private func waitForPendingWritesLocked() {
++        while pendingWrites > 0 { condition.wait() }
++    }
++
++    /// Waits until no admitted capture write is still running.
++    ///
++    /// Called from the machine's stop hook after the gate closed, so no new write can be
++    /// admitted; only writes that were already in flight are awaited.
++    public func drainPendingWrites() async {
++        // Registration happens in one synchronous step: `NSCondition` must not be touched
++        // from an async context directly (it is an error under Swift 6), and the check and
++        // the parking must be atomic so `endWrite` cannot miss a waiter.
++        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
++            condition.lock()
++            if pendingWrites == 0 {
++                condition.unlock()
++                continuation.resume()
++                return
++            }
++            drainWaiters.append(continuation)
++            condition.unlock()
++        }
++    }
+ }
+--- a/Trace/Services/NetworkCaptureService.swift
++++ b/Trace/Services/NetworkCaptureService.swift
+@@ -63,6 +63,8 @@
+     private let saveConfiguration: (CaptureConfiguration) throws -> Void
+     private let waitForRecordingRetry: () async throws -> Void
+     private var operationInProgress = false
++    /// Highest generation accepted from the extension. A reply older than this is stale.
++    private var lastAppliedGeneration = 0
+     @Published private(set) var recordingState: RecordingState
+ 
+     var isCapturing: Bool { vpnManager.isConnected && recordingState == .recording }
+@@ -99,7 +101,16 @@
+         try await prepareForControl()
+         if vpnManager.isConnected {
+             do { applyConfirmedRecordingState(try await queryRecordingState()) }
+-            catch { recordingState = .unknown; throw error }
++            catch {
++                // A lost reply must not degrade to "unknown" when the extension's own
++                // snapshot is fresh enough to answer the question.
++                if let confirmed = recordingStateFromSnapshot() {
++                    applyConfirmedRecordingState(confirmed)
++                } else {
++                    recordingState = .unknown
++                    throw error
++                }
++            }
+         } else if vpnManager.isDefinitelyStopped {
+             applyConfirmedRecordingState(false)
+         } else {
+@@ -115,7 +126,15 @@
+         try await prepareForControl()
+         if vpnManager.isConnected {
+             recordingState = .unknown
+-            applyConfirmedRecordingState(try await queryRecordingState())
++            do {
++                applyConfirmedRecordingState(try await queryRecordingState())
++            } catch {
++                if let confirmed = recordingStateFromSnapshot() {
++                    applyConfirmedRecordingState(confirmed)
++                } else {
++                    throw error
++                }
++            }
+             return
+         }
+         try setRecordingRequested(false)
+@@ -232,20 +251,42 @@
+         throw lastError
+     }
+ 
+-    private func decodeRecordingState(_ data: Data?) throws -> Bool {
+-        guard let data,
+-              let response = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+-            throw ServiceError.recordingStateUnconfirmed
+-        }
++    /// Applies a decoded reply, refusing one that predates the last applied generation.
++    /// A delayed reply from an earlier toggle can no longer move the state backwards.
++    private func applyReply(_ response: [String: Any]) throws -> Bool {
+         if response["transitioning"] as? Bool == true {
+             throw ServiceError.transitionInProgress
+         }
+         guard let recording = response["recording"] as? Bool else {
+             throw ServiceError.recordingStateUnconfirmed
+         }
++        if let generation = response["generation"] as? Int,
++           generation < lastAppliedGeneration {
++            // Stale reply: report the state we already know instead of downgrading it.
++            return recordingState == .recording
++        }
++        if let generation = response["generation"] as? Int {
++            lastAppliedGeneration = generation
++        }
+         return recording
+     }
+ 
++    private func decodeRecordingState(_ data: Data?) throws -> Bool {
++        guard let data,
++              let response = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
++            throw ServiceError.recordingStateUnconfirmed
++        }
++        return try applyReply(response)
++    }
++
++    /// Fallback used when the extension's reply is unavailable but its published snapshot
++    /// is fresh. Reading a file cannot change state, so this is always safe to attempt.
++    private func recordingStateFromSnapshot() -> Bool? {
++        guard let snapshot = RecordingSnapshotStore.load() else { return nil }
++        guard Date().timeIntervalSince(snapshot.updatedAt) < 15 else { return nil }
++        return snapshot.isRecording
++    }
++
+     private func confirmRecordingState(_ expected: Bool) async throws {
+         let requestID = UUID().uuidString
+         let initialError: Error
+--- a/Trace/ViewModels/CaptureViewModel.swift
++++ b/Trace/ViewModels/CaptureViewModel.swift
+@@ -1844,6 +1844,7 @@
+         recoveryTask = Task { [weak self] in
+             guard let self else { return }
+             guard await self.waitForVPNStatusResolution(), !Task.isCancelled else { return }
++            self.repairUnattributedRequests()
+             self.recoverInterruptedSessions()
+         }
+     }
+@@ -1859,6 +1860,23 @@
+         }
+     }
+ 
++    /// Files request rows that older builds stored without a session identity.
++    ///
++    /// Runs at most once per database (`storage_metadata` marker), touches nothing but the
++    /// session identity of those rows, and is skipped entirely when the database or its
++    /// backup is unavailable. It must run whether or not the service is running: the rows
++    /// are already on disk either way, and the write is guarded by the database lock.
++    private func repairUnattributedRequests() {
++        guard ownsCaptureLifecycle else { return }
++        let report = UnattributedRequestMigration.run(storage: storage)
++        if let report {
++            CoreLog.storage.info(
++                "event=storage.session_migration outcome=reported attributed=\(report.attributedRows) skipped=\(report.skippedRows)"
++            )
++            loadSessions()
++        }
++    }
++
+     private func recoverInterruptedSessions() {
+         guard VPNManager.shared.isDefinitelyStopped else {
+             if isCapturing { adoptActiveSessionIfNeeded() }
+--- a/Trace/Views/NetworkView.swift
++++ b/Trace/Views/NetworkView.swift
+@@ -253,31 +253,33 @@
+                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+             }
+             BottomActionBar(
+-            isCapturing: viewModel.isCapturing,
+-            isServiceRunning: viewModel.isServiceRunning,
+-            isStateUnknown: viewModel.isRecordingStateUnknown,
+-            isTransitioning: viewModel.isCaptureTransitioning,
+-            onToggleCapture: {
+-                toastMessage = nil
+-                Task {
+-                    do {
+-                        if viewModel.isRecordingStateUnknown {
+-                            try await viewModel.refreshCaptureState()
+-                        } else {
+-                            try await viewModel.setCaptureEnabled(!viewModel.isCapturing)
+-                        }
+-                    } catch {
+-                        if let vpnError = error as? VPNError, vpnError == .notConfigured {
+-                            showingVPNSetupAlert = true
+-                        } else {
+-                            toastMessage = error.localizedDescription
++                isCapturing: viewModel.isCapturing,
++                isServiceRunning: viewModel.isServiceRunning,
++                isStateUnknown: viewModel.isRecordingStateUnknown,
++                isTransitioning: viewModel.isCaptureTransitioning,
++                onToggleCapture: {
++                    toastMessage = nil
++                    Task {
++                        do {
++                            // An unknown state is resolved by reading the extension's snapshot,
++                            // never by re-sending a start/stop intent the user did not choose.
++                            if viewModel.isRecordingStateUnknown {
++                                try await viewModel.refreshCaptureState()
++                            } else {
++                                try await viewModel.setCaptureEnabled(!viewModel.isCapturing)
++                            }
++                        } catch {
++                            if let vpnError = error as? VPNError, vpnError == .notConfigured {
++                                showingVPNSetupAlert = true
++                            } else {
++                                toastMessage = error.localizedDescription
++                            }
+                         }
+                     }
++                },
++                onNewRequest: {
++                    showingRequestBuilder = true
+                 }
+-            },
+-            onNewRequest: {
+-                showingRequestBuilder = true
+-            }
+             )
+         }
+         .padding(.horizontal)
+--- a/Trace/Views/Settings/MCPView.swift
++++ b/Trace/Views/Settings/MCPView.swift
+@@ -27,7 +27,7 @@
+         let stored = TraceMCPPreferences.load()
+         _preferences = State(initialValue: stored)
+         _portText = State(initialValue: String(stored.port))
+-        _snapshot = State(initialValue: TraceMCPServer.shared.runtimeSnapshot)
++        _snapshot = State(initialValue: TraceMCPStatusStore.loadLastSnapshot() ?? .offline)
+     }
+ 
+     var body: some View {
+@@ -177,7 +177,7 @@
+     private func toggle(_ enabled: Bool) {
+         preferences.enabled = enabled
+         preferences.save()
+-        lifecycle.refresh(notifyExtension: true)
++        lifecycle.applyPreferences { $0.enabled = enabled }
+         refresh()
+     }
+ 
+@@ -189,7 +189,7 @@
+         }
+         preferences.port = port
+         preferences.save()
+-        lifecycle.refresh(notifyExtension: true)
++        lifecycle.applyPreferences { $0.port = port }
+         portText = String(preferences.port)
+         refresh()
+     }
+@@ -203,18 +203,18 @@
+     }
+ 
+     private func refresh() {
+-        var current = TraceMCPServer.shared.runtimeSnapshot
+-        // A persisted successful self-test is not evidence that the old listener is alive.
+-        if VPNManager.shared.isConnected,
+-           let url = TraceMCPStatusStore.hostFileURL("extension"),
+-           let data = try? Data(contentsOf: url),
+-           let stored = try? JSONDecoder().decode(TraceMCPRuntimeSnapshot.self, from: data),
+-           stored.host == "extension", stored.port == preferences.port,
+-           let updated = ISO8601DateFormatter().date(from: stored.updatedAt),
+-           (0 ... 12).contains(Date().timeIntervalSince(updated)) {
+-            current = stored
++        // The extension is the only listener, so only its snapshot counts. A stale file
++        // from a previous run must not be shown as a live service.
++        guard let url = TraceMCPStatusStore.hostFileURL("extension"),
++              let data = try? Data(contentsOf: url),
++              let stored = try? JSONDecoder().decode(TraceMCPRuntimeSnapshot.self, from: data),
++              stored.host == "extension", stored.port == preferences.port,
++              let updated = ISO8601DateFormatter().date(from: stored.updatedAt),
++              (0 ... 12).contains(Date().timeIntervalSince(updated)) else {
++            snapshot = .offline
++            return
+         }
+-        snapshot = current
++        snapshot = stored
+     }
+ 
+     @MainActor
+--- a/TraceProxy/MITM/MITMProxyServer.swift
++++ b/TraceProxy/MITM/MITMProxyServer.swift
+@@ -50,10 +50,19 @@
+     private var logSampler = LogSampler()
+     private var samplingSequence: Int = 0
+ 
++    /// Resolves the capture session for every stored request. Injectable so a test can
++    /// prove that a request without a session is never persisted.
++    private let sessionAttributor: CapturedSessionIdentifying
++
+     /// Creates a local-only MITM proxy bound to loopback, with an optional shared event log sink.
+-    public init(port: UInt16, eventLog: NDJSONLogWriter? = nil) {
++    public init(
++        port: UInt16,
++        eventLog: NDJSONLogWriter? = nil,
++        sessionAttributor: CapturedSessionIdentifying = CapturedSessionAttributor.shared
++    ) {
+         self.port = port
+         self.eventLog = eventLog
++        self.sessionAttributor = sessionAttributor
+         queue.setSpecific(key: queueKey, value: ())
+     }
+ 
+@@ -413,33 +422,40 @@
+             )
+             return
+         }
++        // Every stored request must carry a session identity. A row without one is
++        // written to disk yet invisible on the home screen, which only lists the current
++        // session; that is the historical "nothing captured" defect.
++        guard let attributedRequest = sessionAttributor.attributed(request) else {
++            appendProxyCaptureEvent(request, outcome: "skipped", reason: "no_active_session")
++            return
++        }
+         do {
+-            guard try CaptureRecordingState.shared.withRecording(startedAt: request.timestamp, {
+-                try AppGroupStorage.shared.saveRequest(request)
++            guard try CaptureRecordingState.shared.withRecording(startedAt: attributedRequest.timestamp, {
++                try AppGroupStorage.shared.saveRequest(attributedRequest)
+                 return true
+             }) == true else { return }
+             appendProxyCaptureEvent(
+-                request,
++                attributedRequest,
+                 outcome: terminalFailureReason == nil ? "success" : "failure",
+                 reason: terminalFailureReason
+             )
+-            let hostHash = URL(string: request.url)?.host.map { LogRedaction.hash($0) } ?? "unknown"
+-            let protocolVersion = request.protocolVersion?.rawValue ?? "http1.1"
++            let hostHash = URL(string: attributedRequest.url)?.host.map { LogRedaction.hash($0) } ?? "unknown"
++            let protocolVersion = attributedRequest.protocolVersion?.rawValue ?? "http1.1"
+             eventLog?.append(
+                 type: "tcp_plaintext_capture",
+-                msg: "outcome=decrypted request_id=\(request.id.uuidString) host_hash=\(hostHash) protocol=\(protocolVersion)"
++                msg: "outcome=decrypted request_id=\(attributedRequest.id.uuidString) host_hash=\(hostHash) protocol=\(protocolVersion)"
+             )
+-            appendBodyStorageSummaryEvent(request, hostHash: hostHash, protocolVersion: protocolVersion)
++            appendBodyStorageSummaryEvent(attributedRequest, hostHash: hostHash, protocolVersion: protocolVersion)
+             if logSampler.shouldLog(key: "proxy.request_saved", first: 10, every: 200) {
+-                let protocolVersion = request.protocolVersion?.rawValue ?? "unknown"
++                let protocolVersion = attributedRequest.protocolVersion?.rawValue ?? "unknown"
+                 let outcome = terminalFailureReason == nil ? "success" : "failure"
+                 ProxyLog.mitm.debug(
+-                    "event=proxy.request_saved outcome=\(outcome, privacy: .public) method=\(request.method.rawValue, privacy: .public) protocol=\(protocolVersion, privacy: .public) duration_ms=\(Int(request.duration * 1000), privacy: .public) url=\(request.url, privacy: .private(mask: .hash)) request_id=\(request.id.uuidString, privacy: .public)"
++                    "event=proxy.request_saved outcome=\(outcome, privacy: .public) method=\(attributedRequest.method.rawValue, privacy: .public) protocol=\(protocolVersion, privacy: .public) duration_ms=\(Int(attributedRequest.duration * 1000), privacy: .public) url=\(attributedRequest.url, privacy: .private(mask: .hash)) request_id=\(attributedRequest.id.uuidString, privacy: .public)"
+                 )
+             }
+ 
+             if rawCaptureEnabled, pcapWriter != nil {
+-                captureRequestToPCAP(request)
++                captureRequestToPCAP(attributedRequest)
+             }
+         } catch {
+             ProxyLog.mitm.error("event=proxy.request_saved outcome=failure error=\(error.localizedDescription, privacy: .public)")
+--- a/TraceVPN/Providers/PacketTunnelProvider+Messaging.swift
++++ b/TraceVPN/Providers/PacketTunnelProvider+Messaging.swift
+@@ -54,6 +54,9 @@
+     ) async {
+         switch message.command {
+         case .refreshMCP:
++            // The preference may have changed the port. Restarting is what applies it:
++            // calling only `startRetrying` would leave the previous port bound.
++            TraceMCPServer.shared.stop()
+             TraceMCPBootstrap.startRetryingIfEnabled(host: "extension")
+             let preferences = TraceMCPPreferences.load()
+             completionHandler.call(try? JSONSerialization.data(withJSONObject: [
+@@ -88,11 +91,16 @@
+                 let runtimeConfiguration = await loadTunnelProviderConfiguration(captureConfiguration: capture)
+                 await syncRecordingState(using: runtimeConfiguration)
+             }
+-            let recording = CaptureRecordingState.shared.isRecording
++            // The snapshot is the authority; the legacy boolean is derived from it.
++            let snapshot = RecordingControl.shared.stateMachine.snapshot
++            let recording = snapshot.isRecording
++            RecordingSnapshotStore.publish(snapshot)
+             var response: [String: Any] = [
+-                "recording": recording, "transitioning": false, "protocol_version": 2,
++                "recording": recording, "transitioning": snapshot.isTransitioning, "protocol_version": 3,
+                 "request_id": requestID,
+-                "session_id": (captureSessionCoordinator.currentSession?.id.uuidString as Any?) ?? NSNull()
++                "generation": Int(snapshot.generation),
++                "phase": snapshot.phase.rawValue,
++                "session_id": (snapshot.sessionID as Any?) ?? NSNull()
+             ]
+             if let expected = requestedRecording {
+                 let outcome = recording == expected ? "applied" : "rejected"
+@@ -173,7 +181,7 @@
+ 
+     /// Toggle persistence only: do not reset packet forwarding, active sockets or the MCP listener.
+     func syncRecordingState(using configuration: TunnelProviderConfiguration) async {
+-        prepareRecordingSession(using: configuration)
++        await prepareRecordingSession(using: configuration)
+         await syncCaptureSettings(using: configuration)
+         let writer = createPacketCaptureWriterIfNeeded(enabled: configuration.packetCaptureEnabled)
+         await runtimeState.updatePacketCaptureSettings(
+@@ -183,16 +191,47 @@
+         )
+         if !configuration.capture.isRecordingEnabled {
+             captureSessionCoordinator.finalize(endReason: .userStopped)
++            // Drop the identity with the session, so a stale proposal can never be
++            // picked up by a later run.
++            RecordingControl.shared.registry.end()
+         }
+     }
+ 
+-    func prepareRecordingSession(using configuration: TunnelProviderConfiguration) {
+-        guard configuration.capture.isRecordingEnabled,
+-              let session = captureSessionCoordinator.begin() else {
+-            CaptureRecordingState.shared.setRecording(false)
++    /// Applies the requested recording intent through the state machine, which is the
++    /// single authority for the phase and the session identity.
++    ///
++    /// The transition is awaited, so the acknowledgement the app receives always
++    /// describes a fully applied state. An acknowledgement that outruns its transition
++    /// is what made the app fall back to "unknown".
++    func prepareRecordingSession(using configuration: TunnelProviderConfiguration) async {
++        let machine = RecordingControl.shared.stateMachine
++        guard configuration.capture.isRecordingEnabled else {
++            await machine.stop(reason: .userStopped)
+             return
+         }
+-        CaptureRecordingState.shared.setRecording(true, startedAt: session.createdAt)
++        // The transition queue serialises whole transitions, so a machine that reports
++        // `busy` here belongs to a transition this process did not observe. Wait for it to
++        // settle instead of silently keeping recording off.
++        if machine.snapshot.isTransitioning {
++            _ = await machine.stop(reason: .userStopped)
++        }
++        guard let session = captureSessionCoordinator.begin() else {
++            // No session can be resolved, so nothing could be stored. Recording must not
++            // be reported as active: an open gate with no session is exactly the defect
++            // that produced unattributed rows.
++            await machine.stop(reason: .sessionUnavailable)
++            return
++        }
++        switch machine.start(sessionID: session.id.uuidString, startedAt: session.createdAt) {
++        case .applied:
++            // Adopt the identity only once the machine accepted the session, so a refused
++            // start cannot leave a proposal behind for the next request to pick up.
++            RecordingControl.shared.registry.propose(
++                SessionRegistry.SessionRef(id: session.id, createdAt: session.createdAt)
++            )
++        case .busy, .sessionUnavailable, .superseded:
++            await machine.stop(reason: .sessionUnavailable)
++        }
+     }
+ 
+     func refreshCaptureConfiguration() async {
+--- a/TraceVPN/Providers/PacketTunnelProvider.swift
++++ b/TraceVPN/Providers/PacketTunnelProvider.swift
+@@ -248,7 +248,7 @@
+         currentCaptureMode = runtimeConfiguration.captureMode
+ 
+         // Starting only the network service must never create a phantom capture record.
+-        prepareRecordingSession(using: runtimeConfiguration)
++        await prepareRecordingSession(using: runtimeConfiguration)
+ 
+         await HardeningConfig.shared.logCurrentConfig()
+ 
+@@ -485,6 +485,7 @@
+                 )
+                 await runtimeState.stopPacketFlow()
+                 captureSessionCoordinator.finalize(endReason: .appTerminated)
++                RecordingControl.shared.registry.end()
+                 eventLogQueue.sync {
+                     eventLogWriter?.close()
+                     eventLogWriter = nil
+@@ -509,6 +510,7 @@
+                 )
+                 await runtimeState.stopPacketFlow()
+                 captureSessionCoordinator.finalize(endReason: .appTerminated)
++                RecordingControl.shared.registry.end()
+                 eventLogQueue.sync {
+                     eventLogWriter?.close()
+                     eventLogWriter = nil

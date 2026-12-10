@@ -22,6 +22,10 @@ production = [
     'TraceCore/Config/CaptureRecordingState.swift',
     'TraceCore/Config/RecordingTransitionQueue.swift',
     'TraceCore/Models/CaptureSession.swift',
+    'TraceCore/Recording/RecordingControl.swift',
+    'TraceCore/Recording/RecordingStateMachine.swift',
+    'TraceCore/Recording/SessionRegistry.swift',
+    'TraceCore/Recording/RecordingSnapshotStore.swift',
     'TraceFeatures/VPN/VPNMessageReply.swift',
     'Trace/Services/NetworkCaptureService.swift',
 ]
@@ -57,6 +61,7 @@ public final class VPNManager: VPNManaging {
 }
 final class AppGroupStorage {
     static let shared = AppGroupStorage()
+    var containerURL: URL? { preconditionFailure("Inject in-memory storage") }
     func loadConfiguration() -> CaptureConfiguration { preconditionFailure("Inject in-memory configuration") }
     func saveConfiguration(_ value: CaptureConfiguration) throws { preconditionFailure("No real storage in regressions") }
 }

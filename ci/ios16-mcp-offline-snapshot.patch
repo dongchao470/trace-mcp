@@ -1,0 +1,26 @@
+--- a/TraceCore/MCP/TraceMCPServer.swift
++++ b/TraceCore/MCP/TraceMCPServer.swift
+@@ -777,6 +777,23 @@
+         self.updatedAt = updatedAt
+         self.pid = pid
+     }
++
++    /// Shown when no live extension snapshot is available. It is deliberately not
++    /// persisted, so it can never be mistaken for a real published state.
++    public static let offline = TraceMCPRuntimeSnapshot(
++        host: "none",
++        port: 0,
++        listening: false,
++        listenerState: "offline",
++        loopbackInterface: false,
++        lastError: nil,
++        lastPeer: nil,
++        connections: 0,
++        selfCheck: nil,
++        selfCheckStatus: nil,
++        updatedAt: "1970-01-01T00:00:00Z",
++        pid: 0
++    )
+ }
+ 
+ public enum TraceMCPStatusStore {
