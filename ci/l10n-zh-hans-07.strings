@@ -13,3 +13,5 @@
 "Stopping capture keeps the network service and MCP running." = "停止抓包后，网络服务与 MCP 仍会继续运行。";
 "The network service did not confirm the recording state. Check the service before trying again." = "网络服务尚未确认抓包状态，请先检查服务状态，不要重复操作。";
 "The network service response timed out; the requested change may already have applied. Check its state before trying again." = "网络服务响应超时，操作可能已经生效。请先检查当前状态，不要重复操作。";
+"Paused · This session is saved in Session History" = "已暂停 · 本次记录已保存到历史会话";
+"Capture ended · Saved in Session History" = "已结束抓包 · 记录已保存在「会话」页";

@@ -384,7 +384,16 @@
          }
 --- a/Trace/ViewModels/CaptureViewModel.swift
 +++ b/Trace/ViewModels/CaptureViewModel.swift
-@@ -1484,14 +1484,15 @@
+@@ -102,6 +102,8 @@
+     @Published private(set) var isServiceRunning = false
+     @Published private(set) var isRecordingStateUnknown = true
+     @Published private(set) var isCaptureTransitioning = false
++    /// True while the home list shows a session that was paused rather than cleared.
++    @Published private(set) var hasEndedSessionOnDisplay = false
+     @Published var searchText: String = "" {
+         didSet { debounceBodySearch() }
+     }
+@@ -1484,14 +1486,15 @@
      }
  
      func toggleCapture() {
@@ -404,7 +413,7 @@
              } catch {
                  FeatureLog.vpn.error(
                      "event=vpn.capture_toggle outcome=unconfirmed source=ui error=\(error.localizedDescription, privacy: .public)"
-@@ -1546,7 +1547,13 @@
+@@ -1546,7 +1549,13 @@
              isCaptureTransitioning = false
              updateWidget()
          }
@@ -419,7 +428,15 @@
          if captureService.isCapturing { adoptActiveSessionIfNeeded() }
      }
  
-@@ -1843,6 +1850,9 @@
+@@ -1763,6 +1772,7 @@
+     /// Close presentation immediately; persisted history and final traffic totals are independent.
+     private func closeHomePresentation() {
+         homeLifecycle.close()
++        hasEndedSessionOnDisplay = false
+         resetHomeForDisplayedSession()
+     }
+ 
+@@ -1843,6 +1853,9 @@
          recoveryTask?.cancel()
          recoveryTask = Task { [weak self] in
              guard let self else { return }
@@ -429,7 +446,7 @@
              guard await self.waitForVPNStatusResolution(), !Task.isCancelled else { return }
              self.recoverInterruptedSessions()
          }
-@@ -1859,6 +1869,23 @@
+@@ -1859,6 +1872,23 @@
          }
      }
  
@@ -453,11 +470,70 @@
      private func recoverInterruptedSessions() {
          guard VPNManager.shared.isDefinitelyStopped else {
              if isCapturing { adoptActiveSessionIfNeeded() }
+@@ -1927,6 +1957,7 @@
+             try? SessionDirectory.writeMeta(newSession, createdAt: newSession.startTime)
+ 
+             currentSession = newSession
++            hasEndedSessionOnDisplay = false
+             sessions.insert(newSession, at: 0)
+             homeLifecycle.beginSession(sessionID: newSession.id, isNewSession: true)
+             // 开新会话时同时重置 HTTP 与连接列表，历史数据只在抓包记录中查看。
+@@ -1965,15 +1996,15 @@
+     /// - Note: Idempotent. If the VPN extension already closed the record, its end reason is kept
+     ///   and only the statistics are refreshed.
+     func endCurrentSession(reason: SessionEndReason = .userStopped) {
+-        closeHomePresentation()
+         guard let activeID = currentSession?.id else { return }
+         guard var session = (try? storage.session(id: activeID)) ?? currentSession else {
+             currentSession = nil
+             return
+         }
+-        // Stop means stopped: the app must not keep capturing requests into this record even when
+-        // the write below fails (the extension closes the same record on tunnel stop).
+-        currentSession = nil
++        // A paused session stays on screen: the list is the record the user just captured, and
++        // clearing it on pause made the data look lost. Starting a new capture replaces it;
++        // ending the capture explicitly clears it with a pointer to Session History.
++        hasEndedSessionOnDisplay = true
+ 
+         let traffic = sessionTraffic(for: session)
+         session.requestCount = traffic.requestCount
 --- a/Trace/Views/NetworkView.swift
 +++ b/Trace/Views/NetworkView.swift
-@@ -253,31 +253,33 @@
+@@ -217,7 +217,22 @@
+                 onShowFavorites: { showingFavorites = true },
+                 onShowCurlImport: { showingCurlImport = true },
+                 onShowThrottling: { showingThrottling = true },
+-                onClearAll: { showingClearAllAlert = true }
++                onClearAll: { showingClearAllAlert = true },
++                onToggleService: {
++                    Task {
++                        do {
++                            let wasRunning = viewModel.isServiceRunning
++                            try await viewModel.setNetworkServiceEnabled(!wasRunning)
++                            if wasRunning {
++                                // Clearing the list is the visible effect of ending the capture;
++                                // say where the record went instead of leaving an empty screen.
++                                toastMessage = "Capture ended · Saved in Session History"
++                            }
++                        } catch {
++                            toastMessage = error.localizedDescription
++                        }
++                    }
++                }
+             )
+         }
+         .overlay {
+@@ -252,32 +267,40 @@
+                 .padding(12)
                  .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
              }
++            if viewModel.hasEndedSessionOnDisplay {
++                Text(LocalizedStringKey("Paused · This session is saved in Session History"))
++                    .font(.caption)
++                    .foregroundStyle(.secondary)
++                    .frame(maxWidth: .infinity, alignment: .leading)
++            }
              BottomActionBar(
 -            isCapturing: viewModel.isCapturing,
 -            isServiceRunning: viewModel.isServiceRunning,
@@ -511,6 +587,36 @@
              )
          }
          .padding(.horizontal)
+--- a/Trace/Views/NetworkViewToolbar.swift
++++ b/Trace/Views/NetworkViewToolbar.swift
+@@ -17,6 +17,7 @@
+     let onShowCurlImport: () -> Void
+     let onShowThrottling: () -> Void
+     let onClearAll: () -> Void
++    let onToggleService: () -> Void
+ 
+     var body: some ToolbarContent {
+         // Grouping menu (HTTP only)
+@@ -68,6 +69,19 @@
+         // More menu
+         ToolbarItem(placement: .topBarTrailing) {
+             Menu {
++                Section("Network Service") {
++                    Text(LocalizedStringKey(viewModel.isServiceRunning ? "Service Running" : "Service Stopped"))
++                    Button(action: onToggleService) {
++                        Label(
++                            LocalizedStringKey(viewModel.isServiceRunning ? "Stop Network Service" : "Start Network Service"),
++                            systemImage: "power"
++                        )
++                    }
++                    .disabled(viewModel.isCaptureTransitioning)
++                }
++                Section {
++                    Text("Stopping capture keeps the network service and MCP running.")
++                }
+                 Button {
+                     onShowFavorites()
+                 } label: {
 --- a/Trace/Views/Settings/MCPView.swift
 +++ b/Trace/Views/Settings/MCPView.swift
 @@ -27,7 +27,7 @@
