@@ -508,14 +508,14 @@
 +                onClearAll: { showingClearAllAlert = true },
 +                onToggleService: {
 +                    Task {
++                        let wasRunning = viewModel.isServiceRunning
++                        if wasRunning {
++                            // Answer the tap at once: the list clears immediately and tearing the
++                            // tunnel down takes a few seconds, which must not look like a no-op.
++                            toastMessage = "Capture ended · Saved in Session History"
++                        }
 +                        do {
-+                            let wasRunning = viewModel.isServiceRunning
 +                            try await viewModel.setNetworkServiceEnabled(!wasRunning)
-+                            if wasRunning {
-+                                // Clearing the list is the visible effect of ending the capture;
-+                                // say where the record went instead of leaving an empty screen.
-+                                toastMessage = "Capture ended · Saved in Session History"
-+                            }
 +                        } catch {
 +                            toastMessage = error.localizedDescription
 +                        }
