@@ -203,6 +203,73 @@
 +        }
 +    }
  }
+--- a/TraceCore/Recording/RecordingControl.swift
++++ b/TraceCore/Recording/RecordingControl.swift
+@@ -20,16 +20,33 @@
+ public final class RecordingControl: @unchecked Sendable {
+     public static let shared = RecordingControl()
+ 
+-    public let stateMachine = RecordingStateMachine(
+-        onWillStop: { _ in
+-            // The phase is already `.stopping`, so the gate admits nothing new. Writes that
+-            // were admitted before the flip are still running and must finish first.
+-            await CaptureRecordingState.shared.drainPendingWrites()
+-        },
+-        onDidChange: { snapshot in
+-            RecordingSnapshotStore.publish(snapshot)
+-        }
+-    )
++    public let stateMachine: RecordingStateMachine = {
++        // The generation must continue from the published file. Starting at zero makes every
++        // fresh process publish a generation the store refuses as older, so the app keeps
++        // reading a stale idle snapshot and can never confirm a start.
++        let published = RecordingSnapshotStore.load()
++        let seed = RecordingSnapshot(
++            phase: .idle,
++            generation: published?.generation ?? 0,
++            sessionID: nil,
++            startedAt: nil,
++            stopReason: nil,
++            detail: nil,
++            host: "none",
++            updatedAt: Date(timeIntervalSince1970: 0)
++        )
++        return RecordingStateMachine(
++            initial: seed,
++            onWillStop: { _ in
++                // The phase is already `.stopping`, so the gate admits nothing new. Writes that
++                // were admitted before the flip are still running and must finish first.
++                await CaptureRecordingState.shared.drainPendingWrites()
++            },
++            onDidChange: { snapshot in
++                RecordingSnapshotStore.publish(snapshot)
++            }
++        )
++    }()
+     public let registry = SessionRegistry()
+ 
+     private init() {}
+--- a/TraceCore/Recording/RecordingSnapshotStore.swift
++++ b/TraceCore/Recording/RecordingSnapshotStore.swift
+@@ -13,10 +13,17 @@
+ 
+ import Foundation
+ 
++/// A VPN manager that can read the recording snapshot the extension publishes.
++///
++/// Used to confirm a start or stop when provider messages are not delivered on this
++/// install. Mocks that do not implement this keep the message-only contract.
++public protocol RecordingSnapshotConfirming: AnyObject {
++    func waitForPublishedRecording(_ expected: Bool, timeout: TimeInterval) async -> Bool
++}
++
+ public enum RecordingSnapshotStore {
+     /// File name inside the shared container.
+     public static let fileName = "recording-snapshot.json"
+-
+     private static let encoder: JSONEncoder = {
+         let encoder = JSONEncoder()
+         encoder.outputFormatting = [.sortedKeys]
 --- a/Trace/Services/NetworkCaptureService.swift
 +++ b/Trace/Services/NetworkCaptureService.swift
 @@ -63,6 +63,8 @@
@@ -297,6 +364,24 @@
      private func confirmRecordingState(_ expected: Bool) async throws {
          let requestID = UUID().uuidString
          let initialError: Error
+@@ -274,6 +315,17 @@
+             guard recording == expected else { throw ServiceError.recordingStateMismatch(expected: expected) }
+             FeatureLog.vpn.info("event=vpn.recording_ack outcome=recovered request_id=\(requestID, privacy: .public)")
+         } catch {
++            // Provider messages are not delivered on every install. The extension publishes the
++            // authoritative state it applied, so a fresh matching snapshot resolves the intent
++            // without repeating it.
++            if let readback = vpnManager as? RecordingSnapshotConfirming,
++               await readback.waitForPublishedRecording(expected, timeout: 12) {
++                applyConfirmedRecordingState(expected)
++                FeatureLog.vpn.info(
++                    "event=vpn.recording_ack outcome=recovered source=snapshot request_id=\(requestID, privacy: .public)"
++                )
++                return
++            }
+             if recordingState == .unknown { throw initialError }
+             throw error
+         }
 --- a/Trace/ViewModels/CaptureViewModel.swift
 +++ b/Trace/ViewModels/CaptureViewModel.swift
 @@ -1484,14 +1484,15 @@
@@ -561,7 +646,7 @@
              ProxyLog.mitm.error("event=proxy.request_saved outcome=failure error=\(error.localizedDescription, privacy: .public)")
 --- a/TraceVPN/Providers/PacketTunnelProvider+Messaging.swift
 +++ b/TraceVPN/Providers/PacketTunnelProvider+Messaging.swift
-@@ -18,29 +18,51 @@
+@@ -18,29 +18,77 @@
  }
  
  extension PacketTunnelProvider {
@@ -580,6 +665,32 @@
 +        } else {
 +            try? data.write(to: url)
 +        }
++    }
++
++    /// Applies recording changes written to the shared configuration.
++    ///
++    /// Provider messages are not delivered on every install (TrollStore-signed builds answer
++    /// every message with a nil reply), so the configuration file is the control channel that
++    /// always reaches the extension.
++    func startRecordingConfigWatch() {
++        guard recordingConfigWatch == nil else { return }
++        recordingConfigWatch = Task { [weak self] in
++            while !Task.isCancelled {
++                try? await Task.sleep(nanoseconds: 1_000_000_000)
++                guard let self else { return }
++                await self.applyConfiguredRecordingIfNeeded()
++            }
++        }
++    }
++
++    func applyConfiguredRecordingIfNeeded() async {
++        let configuration = AppGroupStorage.shared.loadConfiguration()
++        let machine = RecordingControl.shared.stateMachine
++        guard configuration.isRecordingEnabled != machine.isRecording else { return }
++        let runtimeConfiguration = await loadTunnelProviderConfiguration(captureConfiguration: configuration)
++        await syncRecordingState(using: runtimeConfiguration)
++        RecordingSnapshotStore.publish(machine.snapshot)
++        diag("config_watch desired=\(configuration.isRecordingEnabled) recording=\(machine.isRecording)")
 +    }
 +
      func handleMessage(
@@ -626,7 +737,7 @@
          let boxedMessage = UnsafeSendable(message)
          await recordingTransitions.perform { [weak self] in
              guard let self else { completionHandler.call(nil); return }
-@@ -54,6 +76,9 @@
+@@ -54,6 +102,9 @@
      ) async {
          switch message.command {
          case .refreshMCP:
@@ -636,7 +747,7 @@
              TraceMCPBootstrap.startRetryingIfEnabled(host: "extension")
              let preferences = TraceMCPPreferences.load()
              completionHandler.call(try? JSONSerialization.data(withJSONObject: [
-@@ -88,11 +113,16 @@
+@@ -88,11 +139,16 @@
                  let runtimeConfiguration = await loadTunnelProviderConfiguration(captureConfiguration: capture)
                  await syncRecordingState(using: runtimeConfiguration)
              }
@@ -656,7 +767,7 @@
              ]
              if let expected = requestedRecording {
                  let outcome = recording == expected ? "applied" : "rejected"
-@@ -105,7 +135,9 @@
+@@ -105,7 +161,9 @@
                      await self.runtimeState.appendEventLog(type: "recording_control", msg: "phase=completed request_id=\(requestID) outcome=\(outcome) recording=\(recording) reason=\(reason)")
                  }
              }
@@ -667,16 +778,17 @@
              return
          case .updateHardeningConfig:
              if let config = message.payload["hardeningConfig"] as? [String: Any] {
-@@ -173,7 +205,7 @@
+@@ -173,7 +231,8 @@
  
      /// Toggle persistence only: do not reset packet forwarding, active sockets or the MCP listener.
      func syncRecordingState(using configuration: TunnelProviderConfiguration) async {
 -        prepareRecordingSession(using: configuration)
 +        await prepareRecordingSession(using: configuration)
++        RecordingSnapshotStore.publish(RecordingControl.shared.stateMachine.snapshot)
          await syncCaptureSettings(using: configuration)
          let writer = createPacketCaptureWriterIfNeeded(enabled: configuration.packetCaptureEnabled)
          await runtimeState.updatePacketCaptureSettings(
-@@ -183,16 +215,47 @@
+@@ -183,16 +242,48 @@
          )
          if !configuration.capture.isRecordingEnabled {
              captureSessionCoordinator.finalize(endReason: .userStopped)
@@ -690,7 +802,6 @@
 -        guard configuration.capture.isRecordingEnabled,
 -              let session = captureSessionCoordinator.begin() else {
 -            CaptureRecordingState.shared.setRecording(false)
--            return
 +    /// Applies the requested recording intent through the state machine, which is the
 +    /// single authority for the phase and the session identity.
 +    ///
@@ -701,6 +812,7 @@
 +        let machine = RecordingControl.shared.stateMachine
 +        guard configuration.capture.isRecordingEnabled else {
 +            await machine.stop(reason: .userStopped)
++            RecordingSnapshotStore.publish(machine.snapshot)
 +            return
 +        }
 +        // The transition queue serialises whole transitions, so a machine that reports
@@ -714,8 +826,9 @@
 +            // be reported as active: an open gate with no session is exactly the defect
 +            // that produced unattributed rows.
 +            await machine.stop(reason: .sessionUnavailable)
-+            return
-+        }
+             return
+         }
+-        CaptureRecordingState.shared.setRecording(true, startedAt: session.createdAt)
 +        switch machine.start(sessionID: session.id.uuidString, startedAt: session.createdAt) {
 +        case .applied:
 +            // Adopt the identity only once the machine accepted the session, so a refused
@@ -725,23 +838,55 @@
 +            )
 +        case .busy, .sessionUnavailable, .superseded:
 +            await machine.stop(reason: .sessionUnavailable)
-         }
--        CaptureRecordingState.shared.setRecording(true, startedAt: session.createdAt)
++        }
      }
  
      func refreshCaptureConfiguration() async {
 --- a/TraceVPN/Providers/PacketTunnelProvider.swift
 +++ b/TraceVPN/Providers/PacketTunnelProvider.swift
-@@ -248,7 +248,7 @@
+@@ -132,6 +132,12 @@
+     var certificateCleanupTask: Task<Void, Never>?
+     var metricsTask: Task<Void, Never>?
+     var heartbeatTask: Task<Void, Never>?
++    /// Applies recording changes written to the shared configuration.
++    ///
++    /// Provider messages are not delivered on every install (TrollStore-signed builds answer
++    /// every message with a nil reply), so the configuration file is the control channel that
++    /// always reaches the extension.
++    var recordingConfigWatch: Task<Void, Never>?
+ 
+     // MARK: - Network Configuration
+ 
+@@ -228,6 +234,7 @@
+                     await self.runtimeState.setStopping(false)
+                     try await self.performStart(invocationID: invocationID)
+                 }
++                self.startRecordingConfigWatch()
+                 await completion.complete(nil)
+             } catch {
+                 await completion.complete(error)
+@@ -248,7 +255,10 @@
          currentCaptureMode = runtimeConfiguration.captureMode
  
          // Starting only the network service must never create a phantom capture record.
 -        prepareRecordingSession(using: runtimeConfiguration)
 +        await prepareRecordingSession(using: runtimeConfiguration)
++        // Publish the state the tunnel is actually in, so the app can confirm a start even when
++        // provider messages are not delivered on this install.
++        RecordingSnapshotStore.publish(RecordingControl.shared.stateMachine.snapshot)
  
          await HardeningConfig.shared.logCurrentConfig()
  
-@@ -485,6 +485,7 @@
+@@ -408,6 +418,8 @@
+         metricsTask = nil
+         heartbeatTask?.cancel()
+         heartbeatTask = nil
++        recordingConfigWatch?.cancel()
++        recordingConfigWatch = nil
+ 
+         let stopCompletionBox = CompletionHandlerBox<Void> { _ in completionHandler() }
+         let stopCompletion = CompletionOnce(handler: stopCompletionBox, queue: completionQueue)
+@@ -485,6 +497,7 @@
                  )
                  await runtimeState.stopPacketFlow()
                  captureSessionCoordinator.finalize(endReason: .appTerminated)
@@ -749,7 +894,7 @@
                  eventLogQueue.sync {
                      eventLogWriter?.close()
                      eventLogWriter = nil
-@@ -509,6 +510,7 @@
+@@ -509,6 +522,7 @@
                  )
                  await runtimeState.stopPacketFlow()
                  captureSessionCoordinator.finalize(endReason: .appTerminated)
@@ -757,7 +902,7 @@
                  eventLogQueue.sync {
                      eventLogWriter?.close()
                      eventLogWriter = nil
-@@ -528,6 +530,7 @@
+@@ -528,6 +542,7 @@
      ///   - messageData: JSON-encoded dictionary with "command" and optional payload
      ///   - completionHandler: Optional callback for responses (queries only)
      override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
@@ -765,7 +910,7 @@
          do {
              let message = try decodeAppMessage(from: messageData)
              let completion = AppMessageCompletion(handler: completionHandler, queue: completionQueue)
-@@ -538,6 +541,7 @@
+@@ -538,6 +553,7 @@
              VPNLog.tunnel.error(
                  "event=vpn.app_message_decode outcome=failure error=\(String(describing: error), privacy: .public)"
              )
@@ -919,3 +1064,28 @@
      /// Sends the latest throttling state to the Network Extension if connected.
      public func updateThrottlingState(_ state: NetworkThrottlingState) async {
          guard isConnected else { return }
+@@ -729,3 +763,24 @@
+         }
+     }
+ }
++
++// MARK: - Snapshot Confirmation
++
++extension VPNManager: RecordingSnapshotConfirming {
++    /// Waits for the extension's published snapshot to report `expected`.
++    ///
++    /// Only a fresh snapshot counts: an old file must never confirm an intent this attempt
++    /// did not apply.
++    public nonisolated func waitForPublishedRecording(_ expected: Bool, timeout: TimeInterval) async -> Bool {
++        let deadline = Date().addingTimeInterval(timeout)
++        while Date() < deadline {
++            if let snapshot = RecordingSnapshotStore.load(),
++               snapshot.isRecording == expected,
++               Date().timeIntervalSince(snapshot.updatedAt) < 5 {
++                return true
++            }
++            try? await Task.sleep(nanoseconds: 200_000_000)
++        }
++        return false
++    }
++}
