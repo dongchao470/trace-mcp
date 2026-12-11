@@ -244,7 +244,71 @@
              return
          }
          try setRecordingRequested(false)
-@@ -232,20 +246,47 @@
+@@ -163,7 +177,16 @@
+             try setRecordingRequested(true)
+             recordingState = .unknown
+             if !vpnManager.isConnected { try await vpnManager.start() }
+-            try await confirmRecordingState(true)
++            // The provider accepts messages only once the tunnel is fully up; a message sent
++            // in that window comes back as a nil reply, which decode maps to
++            // `recordingStateUnconfirmed` even though the tunnel is already capturing from the
++            // configuration. Probe first so a fresh start is not misreported as unconfirmed.
++            let reported = try await waitForProviderReadiness(timeout: 20)
++            if reported == true {
++                applyConfirmedRecordingState(true)
++            } else {
++                try await confirmRecordingState(true)
++            }
+         } catch {
+             // Delete only a record owned by this attempt, with the tunnel definitely stopped.
+             if vpnManager.isDefinitelyStopped {
+@@ -189,7 +212,19 @@
+         try setRecordingRequested(false)
+         if vpnManager.isConnected {
+             recordingState = .unknown
+-            try await confirmRecordingState(false)
++            _ = try? await waitForProviderReadiness(timeout: 8)
++            do {
++                try await confirmRecordingState(false)
++            } catch {
++                // A stop must take effect even when the provider cannot confirm it. Tearing the
++                // tunnel down is an authoritative stop of every writer, so do that instead of
++                // surfacing an error and leaving the capture running.
++                try? await vpnManager.stopAndWait()
++                guard vpnManager.isDefinitelyStopped else { throw error }
++                applyConfirmedRecordingState(false)
++                FeatureLog.vpn.warning("event=vpn.capture_stop outcome=forced_tunnel_stopped")
++                return
++            }
+         } else if vpnManager.isDefinitelyStopped {
+             recordingState = .paused
+         } else {
+@@ -200,6 +235,24 @@
+         FeatureLog.vpn.info("event=vpn.capture_stop outcome=confirmed service_kept_running=true source=app")
+     }
+ 
++    /// Waits until the tunnel provider answers a recording-state query.
++    ///
++    /// - Parameter timeout: How long to keep probing; each probe is one provider message.
++    /// - Returns: The recording flag from the first usable reply, or `nil` when none arrived.
++    private func waitForProviderReadiness(timeout: TimeInterval) async throws -> Bool? {
++        let deadline = Date().addingTimeInterval(timeout)
++        while Date() < deadline {
++            try Task.checkCancellation()
++            if let data = try? await vpnManager.sendMessage(["command": "getRecordingState"]),
++               let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++               let recording = response["recording"] as? Bool {
++                return recording
++            }
++            try await waitForRecordingRetry()
++        }
++        return nil
++    }
++
+     private func setRecordingRequested(_ enabled: Bool) throws {
+         var config = loadConfiguration()
+         config.isRecordingEnabled = enabled
+@@ -232,20 +285,47 @@
          throw lastError
      }
  
