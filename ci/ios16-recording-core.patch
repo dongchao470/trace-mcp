@@ -299,7 +299,27 @@
          let initialError: Error
 --- a/Trace/ViewModels/CaptureViewModel.swift
 +++ b/Trace/ViewModels/CaptureViewModel.swift
-@@ -1546,7 +1546,13 @@
+@@ -1484,14 +1484,15 @@
+     }
+ 
+     func toggleCapture() {
+-        let enabled = !isCapturing
+         Task {
+             do {
+                 if isRecordingStateUnknown {
+-                    try await refreshCaptureState()
+-                } else {
+-                    try await setCaptureEnabled(enabled)
++                    // Resolve once, then still honour the tap. An unconfirmed read must not
++                    // leave the switch unable to start or stop capture; the service path
++                    // starts the tunnel when it is not running.
++                    try? await refreshCaptureState()
+                 }
++                try await setCaptureEnabled(!isCapturing)
+             } catch {
+                 FeatureLog.vpn.error(
+                     "event=vpn.capture_toggle outcome=unconfirmed source=ui error=\(error.localizedDescription, privacy: .public)"
+@@ -1546,7 +1547,13 @@
              isCaptureTransitioning = false
              updateWidget()
          }
@@ -314,7 +334,7 @@
          if captureService.isCapturing { adoptActiveSessionIfNeeded() }
      }
  
-@@ -1843,6 +1849,9 @@
+@@ -1843,6 +1850,9 @@
          recoveryTask?.cancel()
          recoveryTask = Task { [weak self] in
              guard let self else { return }
@@ -324,7 +344,7 @@
              guard await self.waitForVPNStatusResolution(), !Task.isCancelled else { return }
              self.recoverInterruptedSessions()
          }
-@@ -1859,6 +1868,23 @@
+@@ -1859,6 +1869,23 @@
          }
      }
  
@@ -541,7 +561,43 @@
              ProxyLog.mitm.error("event=proxy.request_saved outcome=failure error=\(error.localizedDescription, privacy: .public)")
 --- a/TraceVPN/Providers/PacketTunnelProvider+Messaging.swift
 +++ b/TraceVPN/Providers/PacketTunnelProvider+Messaging.swift
-@@ -54,6 +54,9 @@
+@@ -23,21 +23,23 @@
+         completionHandler: AppMessageCompletion
+     ) async {
+         if case .getRecordingState = message.command {
++            // Answer from the state machine itself. Routing this through the transition queue
++            // reported "transitioning" whenever any command was in flight, so the app could
++            // never confirm the state it had just asked for and refused further input.
+             let provider = UnsafeSendable(self)
+-            let snapshot = await recordingTransitions.readIfIdle {
+-                RecordingQuerySnapshot(
+-                    recording: CaptureRecordingState.shared.isRecording,
+-                    sessionID: provider.value.captureSessionCoordinator.currentSession?.id.uuidString
+-                )
+-            }
+-            let response: [String: Any]
+-            if let snapshot {
+-                response = ["recording": snapshot.recording,
+-                            "session_id": (snapshot.sessionID as Any?) ?? NSNull(),
+-                            "transitioning": false]
++            let snapshot = RecordingControl.shared.stateMachine.snapshot
++            let sessionID: Any
++            if let id = snapshot.sessionID ?? provider.value.captureSessionCoordinator.currentSession?.id.uuidString {
++                sessionID = id
+             } else {
+-                response = ["transitioning": true]
++                sessionID = NSNull()
+             }
++            let response: [String: Any] = [
++                "recording": snapshot.isRecording,
++                "session_id": sessionID,
++                "transitioning": snapshot.isTransitioning,
++                "generation": snapshot.generation,
++            ]
+             completionHandler.call(try? JSONSerialization.data(withJSONObject: response))
+             return
+         }
+@@ -54,6 +56,9 @@
      ) async {
          switch message.command {
          case .refreshMCP:
@@ -551,7 +607,7 @@
              TraceMCPBootstrap.startRetryingIfEnabled(host: "extension")
              let preferences = TraceMCPPreferences.load()
              completionHandler.call(try? JSONSerialization.data(withJSONObject: [
-@@ -88,11 +91,16 @@
+@@ -88,11 +93,16 @@
                  let runtimeConfiguration = await loadTunnelProviderConfiguration(captureConfiguration: capture)
                  await syncRecordingState(using: runtimeConfiguration)
              }
@@ -571,7 +627,7 @@
              ]
              if let expected = requestedRecording {
                  let outcome = recording == expected ? "applied" : "rejected"
-@@ -173,7 +181,7 @@
+@@ -173,7 +183,7 @@
  
      /// Toggle persistence only: do not reset packet forwarding, active sockets or the MCP listener.
      func syncRecordingState(using configuration: TunnelProviderConfiguration) async {
@@ -580,7 +636,7 @@
          await syncCaptureSettings(using: configuration)
          let writer = createPacketCaptureWriterIfNeeded(enabled: configuration.packetCaptureEnabled)
          await runtimeState.updatePacketCaptureSettings(
-@@ -183,16 +191,47 @@
+@@ -183,16 +193,47 @@
          )
          if !configuration.capture.isRecordingEnabled {
              captureSessionCoordinator.finalize(endReason: .userStopped)
@@ -594,6 +650,7 @@
 -        guard configuration.capture.isRecordingEnabled,
 -              let session = captureSessionCoordinator.begin() else {
 -            CaptureRecordingState.shared.setRecording(false)
+-            return
 +    /// Applies the requested recording intent through the state machine, which is the
 +    /// single authority for the phase and the session identity.
 +    ///
@@ -604,9 +661,8 @@
 +        let machine = RecordingControl.shared.stateMachine
 +        guard configuration.capture.isRecordingEnabled else {
 +            await machine.stop(reason: .userStopped)
-             return
-         }
--        CaptureRecordingState.shared.setRecording(true, startedAt: session.createdAt)
++            return
++        }
 +        // The transition queue serialises whole transitions, so a machine that reports
 +        // `busy` here belongs to a transition this process did not observe. Wait for it to
 +        // settle instead of silently keeping recording off.
@@ -629,7 +685,8 @@
 +            )
 +        case .busy, .sessionUnavailable, .superseded:
 +            await machine.stop(reason: .sessionUnavailable)
-+        }
+         }
+-        CaptureRecordingState.shared.setRecording(true, startedAt: session.createdAt)
      }
  
      func refreshCaptureConfiguration() async {
