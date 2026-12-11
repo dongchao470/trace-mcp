@@ -244,71 +244,7 @@
              return
          }
          try setRecordingRequested(false)
-@@ -163,7 +177,16 @@
-             try setRecordingRequested(true)
-             recordingState = .unknown
-             if !vpnManager.isConnected { try await vpnManager.start() }
--            try await confirmRecordingState(true)
-+            // The provider accepts messages only once the tunnel is fully up; a message sent
-+            // in that window comes back as a nil reply, which decode maps to
-+            // `recordingStateUnconfirmed` even though the tunnel is already capturing from the
-+            // configuration. Probe first so a fresh start is not misreported as unconfirmed.
-+            let reported = try await waitForProviderReadiness(timeout: 20)
-+            if reported == true {
-+                applyConfirmedRecordingState(true)
-+            } else {
-+                try await confirmRecordingState(true)
-+            }
-         } catch {
-             // Delete only a record owned by this attempt, with the tunnel definitely stopped.
-             if vpnManager.isDefinitelyStopped {
-@@ -189,7 +212,19 @@
-         try setRecordingRequested(false)
-         if vpnManager.isConnected {
-             recordingState = .unknown
--            try await confirmRecordingState(false)
-+            _ = try? await waitForProviderReadiness(timeout: 8)
-+            do {
-+                try await confirmRecordingState(false)
-+            } catch {
-+                // A stop must take effect even when the provider cannot confirm it. Tearing the
-+                // tunnel down is an authoritative stop of every writer, so do that instead of
-+                // surfacing an error and leaving the capture running.
-+                try? await vpnManager.stopAndWait()
-+                guard vpnManager.isDefinitelyStopped else { throw error }
-+                applyConfirmedRecordingState(false)
-+                FeatureLog.vpn.warning("event=vpn.capture_stop outcome=forced_tunnel_stopped")
-+                return
-+            }
-         } else if vpnManager.isDefinitelyStopped {
-             recordingState = .paused
-         } else {
-@@ -200,6 +235,24 @@
-         FeatureLog.vpn.info("event=vpn.capture_stop outcome=confirmed service_kept_running=true source=app")
-     }
- 
-+    /// Waits until the tunnel provider answers a recording-state query.
-+    ///
-+    /// - Parameter timeout: How long to keep probing; each probe is one provider message.
-+    /// - Returns: The recording flag from the first usable reply, or `nil` when none arrived.
-+    private func waitForProviderReadiness(timeout: TimeInterval) async throws -> Bool? {
-+        let deadline = Date().addingTimeInterval(timeout)
-+        while Date() < deadline {
-+            try Task.checkCancellation()
-+            if let data = try? await vpnManager.sendMessage(["command": "getRecordingState"]),
-+               let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-+               let recording = response["recording"] as? Bool {
-+                return recording
-+            }
-+            try await waitForRecordingRetry()
-+        }
-+        return nil
-+    }
-+
-     private func setRecordingRequested(_ enabled: Bool) throws {
-         var config = loadConfiguration()
-         config.isRecordingEnabled = enabled
-@@ -232,20 +285,47 @@
+@@ -232,20 +246,47 @@
          throw lastError
      }
  
@@ -625,7 +561,29 @@
              ProxyLog.mitm.error("event=proxy.request_saved outcome=failure error=\(error.localizedDescription, privacy: .public)")
 --- a/TraceVPN/Providers/PacketTunnelProvider+Messaging.swift
 +++ b/TraceVPN/Providers/PacketTunnelProvider+Messaging.swift
-@@ -23,21 +23,23 @@
+@@ -18,29 +18,51 @@
+ }
+ 
+ extension PacketTunnelProvider {
++    /// Extension-side control diagnostics. Append-only; never affects the control path.
++    func diag(_ message: String) {
++        guard let url = FileManager.default.containerURL(
++            forSecurityApplicationGroupIdentifier: AppGroupConfiguration.appGroupIdentifier
++        )?.appendingPathComponent("recording-diag-ext.ndjson") else { return }
++        let stamp = ISO8601DateFormatter().string(from: Date())
++        let line = "\(stamp) pid=\(ProcessInfo.processInfo.processIdentifier) \(message)\n"
++        guard let data = line.data(using: .utf8) else { return }
++        if let handle = try? FileHandle(forWritingTo: url) {
++            defer { try? handle.close() }
++            _ = try? handle.seekToEnd()
++            try? handle.write(contentsOf: data)
++        } else {
++            try? data.write(to: url)
++        }
++    }
++
+     func handleMessage(
+         _ message: AppMessage,
          completionHandler: AppMessageCompletion
      ) async {
          if case .getRecordingState = message.command {
@@ -652,16 +610,23 @@
 -                response = ["transitioning": true]
 +                sessionID = NSNull()
              }
+-            completionHandler.call(try? JSONSerialization.data(withJSONObject: response))
 +            let response: [String: Any] = [
 +                "recording": snapshot.isRecording,
 +                "session_id": sessionID,
 +                "transitioning": snapshot.isTransitioning,
 +                "generation": snapshot.generation,
 +            ]
-             completionHandler.call(try? JSONSerialization.data(withJSONObject: response))
++            let data = try? JSONSerialization.data(withJSONObject: response)
++            diag("reply getRecordingState bytes=\(data?.count ?? -1) recording=\(snapshot.isRecording) generation=\(snapshot.generation)")
++            completionHandler.call(data)
              return
          }
-@@ -54,6 +56,9 @@
++        diag("recv command=\(message.command.rawValue)")
+         let boxedMessage = UnsafeSendable(message)
+         await recordingTransitions.perform { [weak self] in
+             guard let self else { completionHandler.call(nil); return }
+@@ -54,6 +76,9 @@
      ) async {
          switch message.command {
          case .refreshMCP:
@@ -671,7 +636,7 @@
              TraceMCPBootstrap.startRetryingIfEnabled(host: "extension")
              let preferences = TraceMCPPreferences.load()
              completionHandler.call(try? JSONSerialization.data(withJSONObject: [
-@@ -88,11 +93,16 @@
+@@ -88,11 +113,16 @@
                  let runtimeConfiguration = await loadTunnelProviderConfiguration(captureConfiguration: capture)
                  await syncRecordingState(using: runtimeConfiguration)
              }
@@ -691,7 +656,18 @@
              ]
              if let expected = requestedRecording {
                  let outcome = recording == expected ? "applied" : "rejected"
-@@ -173,7 +183,7 @@
+@@ -105,7 +135,9 @@
+                     await self.runtimeState.appendEventLog(type: "recording_control", msg: "phase=completed request_id=\(requestID) outcome=\(outcome) recording=\(recording) reason=\(reason)")
+                 }
+             }
+-            completionHandler.call(try? JSONSerialization.data(withJSONObject: response))
++            let replyData = try? JSONSerialization.data(withJSONObject: response)
++            diag("reply setRecordingState bytes=\(replyData?.count ?? -1) recording=\(recording) expected=\(String(describing: requestedRecording)) request_id=\(requestID)")
++            completionHandler.call(replyData)
+             return
+         case .updateHardeningConfig:
+             if let config = message.payload["hardeningConfig"] as? [String: Any] {
+@@ -173,7 +205,7 @@
  
      /// Toggle persistence only: do not reset packet forwarding, active sockets or the MCP listener.
      func syncRecordingState(using configuration: TunnelProviderConfiguration) async {
@@ -700,7 +676,7 @@
          await syncCaptureSettings(using: configuration)
          let writer = createPacketCaptureWriterIfNeeded(enabled: configuration.packetCaptureEnabled)
          await runtimeState.updatePacketCaptureSettings(
-@@ -183,16 +193,47 @@
+@@ -183,16 +215,47 @@
          )
          if !configuration.capture.isRecordingEnabled {
              captureSessionCoordinator.finalize(endReason: .userStopped)
@@ -781,6 +757,22 @@
                  eventLogQueue.sync {
                      eventLogWriter?.close()
                      eventLogWriter = nil
+@@ -528,6 +530,7 @@
+     ///   - messageData: JSON-encoded dictionary with "command" and optional payload
+     ///   - completionHandler: Optional callback for responses (queries only)
+     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
++        diag("raw_app_message bytes=\(messageData.count) has_completion=\(completionHandler != nil)")
+         do {
+             let message = try decodeAppMessage(from: messageData)
+             let completion = AppMessageCompletion(handler: completionHandler, queue: completionQueue)
+@@ -538,6 +541,7 @@
+             VPNLog.tunnel.error(
+                 "event=vpn.app_message_decode outcome=failure error=\(String(describing: error), privacy: .public)"
+             )
++            diag("decode_failure error=\(String(describing: error))")
+             AppMessageCompletion.call(handler: completionHandler, queue: completionQueue, data: nil)
+         }
+     }
 --- a/Trace/Services/AppMCPServiceCoordinator.swift
 +++ b/Trace/Services/AppMCPServiceCoordinator.swift
 @@ -4,7 +4,12 @@
@@ -870,3 +862,60 @@
 +        refresh(notifyExtension: true)
 +    }
  }
+--- a/TraceFeatures/VPN/VPNManager.swift
++++ b/TraceFeatures/VPN/VPNManager.swift
+@@ -554,12 +554,29 @@
+     public func sendMessage(_ message: [String: Any]) async throws -> Data? {
+         guard let manager = tunnelManager,
+               let session = manager.connection as? NETunnelProviderSession else {
++            VPNManager.diagLog("send command=\(message["command"] as? String ?? "?") error=notConfigured")
+             throw VPNError.notConfigured
+         }
+ 
+         let data = try JSONSerialization.data(withJSONObject: message)
++        let command = message["command"] as? String ?? "?"
++        let started = Date()
++        do {
++            let reply = try await Self.performSend(session: session, data: data)
++            VPNManager.diagLog(
++                "send command=\(command) reply_bytes=\(reply?.count ?? -1) elapsed_ms=\(Int(Date().timeIntervalSince(started) * 1000)) status=\(session.status.rawValue)"
++            )
++            return reply
++        } catch {
++            VPNManager.diagLog(
++                "send command=\(command) error=\(String(describing: error)) elapsed_ms=\(Int(Date().timeIntervalSince(started) * 1000)) status=\(session.status.rawValue)"
++            )
++            throw error
++        }
++    }
+ 
+-        return try await withCheckedThrowingContinuation { continuation in
++    private static func performSend(session: NETunnelProviderSession, data: Data) async throws -> Data? {
++        try await withCheckedThrowingContinuation { continuation in
+             let reply = VPNMessageReply(continuation)
+             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 8) {
+                 reply.finish(.failure(VPNMessageReply.ReplyError.unconfirmed))
+@@ -574,6 +591,23 @@
+         }
+     }
+ 
++    /// App-side control diagnostics. Append-only; never affects the control path.
++    static func diagLog(_ message: String) {
++        guard let url = FileManager.default.containerURL(
++            forSecurityApplicationGroupIdentifier: AppGroupConfiguration.appGroupIdentifier
++        )?.appendingPathComponent("recording-diag-app.ndjson") else { return }
++        let stamp = ISO8601DateFormatter().string(from: Date())
++        let line = "\(stamp) pid=\(ProcessInfo.processInfo.processIdentifier) \(message)\n"
++        guard let data = line.data(using: .utf8) else { return }
++        if let handle = try? FileHandle(forWritingTo: url) {
++            defer { try? handle.close() }
++            _ = try? handle.seekToEnd()
++            try? handle.write(contentsOf: data)
++        } else {
++            try? data.write(to: url)
++        }
++    }
++
+     /// Sends the latest throttling state to the Network Extension if connected.
+     public func updateThrottlingState(_ state: NetworkThrottlingState) async {
+         guard isConnected else { return }
