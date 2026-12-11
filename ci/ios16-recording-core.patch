@@ -1115,7 +1115,19 @@
  }
 --- a/TraceFeatures/VPN/VPNManager.swift
 +++ b/TraceFeatures/VPN/VPNManager.swift
-@@ -554,12 +554,29 @@
+@@ -120,7 +120,10 @@
+             isInitialized = true
+         }
+         stop()
+-        try await waitForStableStatus(expectedConnected: false)
++        // The extension finalizes its writers before the status flips, which can take several
++        // seconds; the stop request is already on its way, so do not hold the caller that long
++        // and do not report a timeout for a stop that is simply still settling.
++        try? await waitForStableStatus(expectedConnected: false, timeout: 2)
+     }
+ 
+     private func waitForStableStatus(expectedConnected: Bool?, timeout: TimeInterval = 20) async throws {
+@@ -554,12 +557,29 @@
      public func sendMessage(_ message: [String: Any]) async throws -> Data? {
          guard let manager = tunnelManager,
                let session = manager.connection as? NETunnelProviderSession else {
@@ -1146,7 +1158,7 @@
              let reply = VPNMessageReply(continuation)
              DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 8) {
                  reply.finish(.failure(VPNMessageReply.ReplyError.unconfirmed))
-@@ -574,6 +591,23 @@
+@@ -574,6 +594,23 @@
          }
      }
  
@@ -1170,7 +1182,7 @@
      /// Sends the latest throttling state to the Network Extension if connected.
      public func updateThrottlingState(_ state: NetworkThrottlingState) async {
          guard isConnected else { return }
-@@ -729,3 +763,24 @@
+@@ -729,3 +766,24 @@
          }
      }
  }
