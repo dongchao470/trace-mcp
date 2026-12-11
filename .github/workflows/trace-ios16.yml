@@ -171,6 +171,15 @@ jobs:
           git diff --check
           git diff --stat | tee ci-logs/recording-core.log
 
+      - name: Stop acknowledgement fast path
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply --check ci/ios16-stop-ack-fast.patch
+          git apply ci/ios16-stop-ack-fast.patch
+          git diff --check
+          git diff --stat | tee ci-logs/stop-ack-fast.log
+
       - name: Assemble Simplified Chinese localization
         shell: bash
         run: |

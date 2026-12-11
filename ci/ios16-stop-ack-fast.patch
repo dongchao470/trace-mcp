@@ -1,0 +1,74 @@
+--- a/TraceVPN/Providers/PacketTunnelProvider+Messaging.swift
++++ b/TraceVPN/Providers/PacketTunnelProvider+Messaging.swift
+@@ -257,6 +257,25 @@
+     func prepareRecordingSession(using configuration: TunnelProviderConfiguration) async {
+         let machine = RecordingControl.shared.stateMachine
+         guard configuration.capture.isRecordingEnabled else {
++            // Announce the pending stop before the barrier runs. The gate is already closed as
++            // soon as the phase turns `.stopping`, so this describes the state truthfully and
++            // lets the app release the control at once instead of waiting out its read timeout
++            // while admitted writes drain. The idle snapshot still follows the transition.
++            let current = machine.snapshot
++            if current.phase == .recording {
++                RecordingSnapshotStore.publish(
++                    RecordingSnapshot(
++                        phase: .stopping,
++                        generation: current.generation,
++                        sessionID: current.sessionID,
++                        startedAt: current.startedAt,
++                        stopReason: .userStopped,
++                        detail: "draining",
++                        host: "extension",
++                        updatedAt: Date()
++                    )
++                )
++            }
+             await machine.stop(reason: .userStopped)
+             RecordingSnapshotStore.publish(machine.snapshot)
+             return
+--- a/Trace/Services/NetworkCaptureService.swift
++++ b/Trace/Services/NetworkCaptureService.swift
+@@ -148,7 +148,10 @@
+         defer { operationInProgress = false }
+         do {
+             try await prepareForControl()
+-            try await stopCaptureInternal()
++            // Shutdown owns the answer to this tap: the tunnel teardown below is what the user
++            // can verify, so the recording acknowledgement only gets a short window before the
++            // service is stopped regardless.
++            try await stopCaptureInternal(ackTimeout: 1.5)
+         } catch {
+             // Explicit service shutdown must still happen after an unconfirmed recording stop.
+             FeatureLog.vpn.warning("event=vpn.capture_stop outcome=unconfirmed proceeding_to_service_stop=true")
+@@ -199,11 +202,11 @@
+         try await stopCaptureInternal()
+     }
+ 
+-    private func stopCaptureInternal() async throws {
++    private func stopCaptureInternal(ackTimeout: TimeInterval = 12) async throws {
+         try setRecordingRequested(false)
+         if vpnManager.isConnected {
+             recordingState = .unknown
+-            try await confirmRecordingState(false)
++            try await confirmRecordingState(false, snapshotTimeout: ackTimeout)
+         } else if vpnManager.isDefinitelyStopped {
+             recordingState = .paused
+         } else {
+@@ -287,7 +290,7 @@
+         return true
+     }
+ 
+-    private func confirmRecordingState(_ expected: Bool) async throws {
++    private func confirmRecordingState(_ expected: Bool, snapshotTimeout: TimeInterval = 12) async throws {
+         let requestID = UUID().uuidString
+         let initialError: Error
+         do {
+@@ -319,7 +322,7 @@
+             // authoritative state it applied, so a fresh matching snapshot resolves the intent
+             // without repeating it.
+             if let readback = vpnManager as? RecordingSnapshotConfirming,
+-               await readback.waitForPublishedRecording(expected, timeout: 12) {
++               await readback.waitForPublishedRecording(expected, timeout: snapshotTimeout) {
+                 applyConfirmedRecordingState(expected)
+                 FeatureLog.vpn.info(
+                     "event=vpn.recording_ack outcome=recovered source=snapshot request_id=\(requestID, privacy: .public)"
